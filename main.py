@@ -3,18 +3,14 @@
 # ============================================================
 
 import os
-import json
 import hashlib
 import secrets
-import inspect
 import re
 import math
 import time
 import threading
-import sqlite3
 from urllib.parse import urlparse
 from pathlib import Path
-from typing import Optional
 
 from dotenv import load_dotenv
 
@@ -32,6 +28,7 @@ from fastapi.responses import (
     Response
 )
 
+from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from starlette.middleware.sessions import SessionMiddleware
@@ -140,11 +137,24 @@ app = FastAPI(
 
 
 # ============================================================
+# DIRECTORIES & STATIC FILES
+# ============================================================
+
+BASE_DIR = Path(__file__).resolve().parent
+TEMPLATES_DIR = BASE_DIR / "templates"
+STATIC_DIR = BASE_DIR / "static"
+
+STATIC_DIR.mkdir(parents=True, exist_ok=True)
+TEMPLATES_DIR.mkdir(parents=True, exist_ok=True)
+
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
+
+
+# ============================================================
 # SESSION SECRET
 # ============================================================
 
-# SECURITY STEP 2.5 - SESSION SECURITY
-# Put a long random value in .env as SESSION_SECRET for production.
 SESSION_SECRET = os.getenv("SESSION_SECRET", "").strip()
 if not SESSION_SECRET:
     SESSION_SECRET = secrets.token_urlsafe(48)
@@ -180,14 +190,8 @@ app.add_middleware(
 # SECURITY STEP 2.6 - CSRF / ABUSE / SECURITY HEADERS
 # ============================================================
 
-# Browser-origin validation protects state-changing requests against
-# cross-site form/fetch attacks while preserving existing API clients
-# that do not send Origin/Referer headers.
 CSRF_PROTECTED_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
-# Basic in-memory rate limiting. This is intentionally lightweight for the
-# current single-process deployment; production should use Redis or another
-# shared store when running multiple workers/instances.
 RATE_LIMIT_WINDOW = 60
 RATE_LIMIT_RULES = {
     "/login": (10, 60),
@@ -212,6 +216,11 @@ _rate_limit_buckets = {}
 
 
 def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "").strip()
+    if forwarded:
+        first_ip = forwarded.split(",")[0].strip()
+        if first_ip:
+            return first_ip
     client = request.client
     return client.host if client else "unknown"
 
@@ -248,7 +257,6 @@ def _is_rate_limited(request: Request) -> bool:
         timestamps.append(now)
         _rate_limit_buckets[key] = timestamps
 
-        # Keep the in-memory structure bounded.
         if len(_rate_limit_buckets) > 5000:
             stale_cutoff = now - window
             stale_keys = [
@@ -263,11 +271,6 @@ def _is_rate_limited(request: Request) -> bool:
 
 
 def _same_origin_request(request: Request) -> bool:
-    """Validate Origin/Referer when browsers provide them.
-
-    Missing Origin/Referer is allowed for backward compatibility with
-    non-browser API clients. A supplied cross-origin value is rejected.
-    """
     host = request.headers.get("host", "").split(":")[0].lower()
     if not host:
         return False
@@ -295,7 +298,6 @@ def _same_origin_request(request: Request) -> bool:
 
 @app.middleware("http")
 async def security_step_2_6_middleware(request: Request, call_next):
-    # Reject obvious cross-site state-changing browser requests.
     if request.method in CSRF_PROTECTED_METHODS:
         if not _same_origin_request(request):
             return JSONResponse(
@@ -306,7 +308,6 @@ async def security_step_2_6_middleware(request: Request, call_next):
                 }
             )
 
-    # Basic abuse/rate protection on authentication and sensitive actions.
     if _is_rate_limited(request):
         response = JSONResponse(
             status_code=429,
@@ -320,8 +321,6 @@ async def security_step_2_6_middleware(request: Request, call_next):
 
     response = await call_next(request)
 
-    # Browser security headers. CSP is intentionally not forced here because
-    # the existing templates may load inline scripts/styles.
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
@@ -339,22 +338,6 @@ async def security_step_2_6_middleware(request: Request, call_next):
 
 
 # ============================================================
-# DIRECTORIES
-# ============================================================
-
-BASE_DIR = Path(__file__).resolve().parent
-
-TEMPLATES_DIR = BASE_DIR / "templates"
-
-STATIC_DIR = BASE_DIR / "static"
-
-
-templates = Jinja2Templates(
-    directory=str(TEMPLATES_DIR)
-)
-
-
-# ============================================================
 # DATABASE INITIALIZATION
 # ============================================================
 
@@ -369,30 +352,25 @@ except Exception as e:
 # ============================================================
 
 def find_template(candidates):
-
     for template_name in candidates:
-
         template_path = TEMPLATES_DIR / template_name
-
         if template_path.exists():
             return template_name
-
     return None
 
 
 def render_page(
     request: Request,
     candidates,
-    context=None
+    context=None,
+    status_code: int = 200
 ):
-
     if context is None:
         context = {}
 
     template_name = find_template(candidates)
 
     if template_name is None:
-
         return HTMLResponse(
             content=(
                 "Template not found. "
@@ -405,7 +383,8 @@ def render_page(
     return templates.TemplateResponse(
         request=request,
         name=template_name,
-        context=context
+        context=context,
+        status_code=status_code
     )
 
 
@@ -417,34 +396,23 @@ PASSWORD_ITERATIONS = 310000
 
 
 def hash_password(password: str) -> str:
-    """Create a versioned PBKDF2-SHA256 password hash."""
-
     salt = secrets.token_hex(16)
-
     password_hash = hashlib.pbkdf2_hmac(
         "sha256",
         password.encode("utf-8"),
         salt.encode("utf-8"),
         PASSWORD_ITERATIONS
     ).hex()
-
     return f"pbkdf2_sha256${PASSWORD_ITERATIONS}${salt}${password_hash}"
 
 
-def verify_password(
-    password: str,
-    stored_password: str
-) -> bool:
-    """Verify new hashes and legacy FoodLoop hashes."""
-
+def verify_password(password: str, stored_password: str) -> bool:
     try:
         parts = str(stored_password).split("$")
-
         if len(parts) == 4 and parts[0] == "pbkdf2_sha256":
             _, iterations_text, salt, stored_hash = parts
             iterations = int(iterations_text)
         elif len(parts) == 2:
-            # Backward compatibility with Step 2.4 and older users.
             salt, stored_hash = parts
             iterations = 100000
         else:
@@ -460,18 +428,12 @@ def verify_password(
             iterations
         ).hex()
 
-        return secrets.compare_digest(
-            password_hash,
-            stored_hash
-        )
-
+        return secrets.compare_digest(password_hash, stored_hash)
     except Exception:
         return False
 
 
 def password_needs_rehash(stored_password: str) -> bool:
-    """Identify legacy or weaker hashes for automatic upgrade on login."""
-
     try:
         parts = str(stored_password).split("$")
         if len(parts) != 4 or parts[0] != "pbkdf2_sha256":
@@ -482,63 +444,28 @@ def password_needs_rehash(stored_password: str) -> bool:
 
 
 # ============================================================
-# LOGGED-IN USER
+# LOGGED-IN USER & ROLE HELPERS
 # ============================================================
 
 def get_logged_in_user(request: Request):
-
     user_id = request.session.get("user_id")
-
     if not user_id:
         return None
-
     try:
-
-        user = database.get_user_by_id(
-            int(user_id)
-        )
-
-        return user
-
+        return database.get_user_by_id(int(user_id))
     except Exception as e:
-
-        print(
-            "GET LOGGED USER ERROR:",
-            e
-        )
-
+        print("GET LOGGED USER ERROR:", e)
         return None
 
-
-# ============================================================
-# REQUIRE LOGIN
-# ============================================================
 
 def require_login(request: Request):
-
-    user = get_logged_in_user(request)
-
-    if not user:
-        return None
-
-    return user
+    return get_logged_in_user(request)
 
 
-# ============================================================
-# ROLE CHECK
-# ============================================================
-
-def user_has_role(
-    user,
-    role
-):
-
+def user_has_role(user, role):
     if not user:
         return False
-
-    return str(
-        user["role"]
-    ).lower() == role.lower()
+    return str(user["role"]).lower() == role.lower()
 
 
 # ============================================================
@@ -610,7 +537,6 @@ def validate_coordinates(latitude, longitude):
 
 
 def parse_positive_id(value, field_name="ID"):
-    """Validate IDs before using them in database lookups."""
     try:
         text = str(value).strip()
         if not re.fullmatch(r"[1-9]\d*", text):
@@ -624,71 +550,30 @@ def parse_positive_id(value, field_name="ID"):
 # ROOT
 # ============================================================
 
-@app.get(
-    "/",
-    response_class=HTMLResponse
-)
-async def home(
-    request: Request
-):
-
+@app.get("/", response_class=HTMLResponse)
+async def home(request: Request):
     user = get_logged_in_user(request)
-
     if user:
+        if user_has_role(user, "provider"):
+            return RedirectResponse("/provider-dashboard", status_code=303)
+        if user_has_role(user, "receiver"):
+            return RedirectResponse("/receiver-dashboard", status_code=303)
 
-        if user_has_role(
-            user,
-            "provider"
-        ):
+    return render_page(request, ["index.html", "home.html"], {"user": user})
 
-            return RedirectResponse(
-                "/provider-dashboard",
-                status_code=303
-            )
 
-        if user_has_role(
-            user,
-            "receiver"
-        ):
+# ============================================================
+# REGISTER PAGE & USER
+# ============================================================
 
-            return RedirectResponse(
-                "/receiver-dashboard",
-                status_code=303
-            )
-
+@app.get("/register", response_class=HTMLResponse)
+async def register_page(request: Request):
     return render_page(
         request,
-        [
-            "index.html",
-            "home.html"
-        ]
+        ["register.html", "registration.html"],
+        {"error": None, "form_data": {}}
     )
 
-
-# ============================================================
-# REGISTER PAGE
-# ============================================================
-
-@app.get(
-    "/register",
-    response_class=HTMLResponse
-)
-async def register_page(
-    request: Request
-):
-
-    return render_page(
-        request,
-        [
-            "register.html",
-            "registration.html"
-        ]
-    )
-
-
-# ============================================================
-# REGISTER USER
-# ============================================================
 
 @app.post("/register")
 async def register_user(
@@ -698,160 +583,71 @@ async def register_user(
     password: str = Form(...),
     role: str = Form(...)
 ):
+    raw_form_data = {"name": name, "email": email, "role": role}
+
+    def _fail(message: str, status_code: int = 400):
+        accepts_json = "application/json" in request.headers.get("accept", "")
+        if accepts_json:
+            return JSONResponse(status_code=status_code, content={"success": False, "message": message})
+        return render_page(
+            request,
+            ["register.html", "registration.html"],
+            {"error": message, "form_data": raw_form_data},
+            status_code=status_code
+        )
 
     try:
-        name = sanitize_text(name, 100)
-        email = validate_email(email)
-        role = sanitize_text(role, 20).lower()
+        clean_name = sanitize_text(name, 100)
+        clean_email = validate_email(email)
+        clean_role = sanitize_text(role, 20).lower()
     except ValueError as e:
-        return HTMLResponse(str(e), status_code=400)
+        return _fail(str(e), 400)
 
-    if not name:
-        return HTMLResponse(
-            "Name is required.",
-            status_code=400
-        )
-
-    if not email:
-        return HTMLResponse(
-            "Email is required.",
-            status_code=400
-        )
-
+    if not clean_name:
+        return _fail("Name is required.", 400)
+    if not clean_email:
+        return _fail("Email is required.", 400)
     if len(password) < 6:
-
-        return HTMLResponse(
-            "Password must contain at least 6 characters.",
-            status_code=400
-        )
-
+        return _fail("Password must contain at least 6 characters.", 400)
     if len(password) > 256:
+        return _fail("Password is too long.", 400)
+    if clean_role not in ["provider", "receiver"]:
+        return _fail("Invalid role.", 400)
 
-        return HTMLResponse(
-            "Password is too long.",
-            status_code=400
-        )
-
-    if role not in [
-        "provider",
-        "receiver"
-    ]:
-
-        return HTMLResponse(
-            "Invalid role.",
-            status_code=400
-        )
-
-
-    # --------------------------------------------------------
-    # CHECK EXISTING USER
-    # --------------------------------------------------------
-
-    existing_user = database.get_user_by_email(
-        email
-    )
-
+    existing_user = database.get_user_by_email(clean_email)
     if existing_user:
+        return _fail("An account with this email already exists.", 400)
 
-        return HTMLResponse(
-            "An account with this email already exists.",
-            status_code=400
-        )
-
-
-    # --------------------------------------------------------
-    # HASH PASSWORD
-    # --------------------------------------------------------
-
-    password_hash = hash_password(
-        password
-    )
-
-
-    # --------------------------------------------------------
-    # CREATE USER
-    # --------------------------------------------------------
+    password_hash = hash_password(password)
 
     try:
-
-        result = database.create_user(
-            name,
-            email,
-            password_hash,
-            role
-        )
-
+        database.create_user(clean_name, clean_email, password_hash, clean_role)
     except TypeError:
-
-        # Compatibility with alternate database signature
-
         try:
-
-            result = database.create_user(
-                name=name,
-                email=email,
+            database.create_user(
+                name=clean_name,
+                email=clean_email,
                 password_hash=password_hash,
-                role=role
+                role=clean_role
             )
-
         except Exception as e:
-
-            print(
-                "CREATE USER ERROR:",
-                e
-            )
-
-            return HTMLResponse(
-                "Unable to create account.",
-                status_code=500
-            )
-
+            print("CREATE USER ERROR:", e)
+            return _fail("Unable to create account.", 500)
     except Exception as e:
+        print("CREATE USER ERROR:", e)
+        return _fail("Unable to create account.", 500)
 
-        print(
-            "CREATE USER ERROR:",
-            e
-        )
-
-        return HTMLResponse(
-            "Unable to create account.",
-            status_code=500
-        )
-
-
-    # --------------------------------------------------------
-    # SUCCESS
-    # --------------------------------------------------------
-
-    return RedirectResponse(
-        "/login",
-        status_code=303
-    )
+    return RedirectResponse("/login", status_code=303)
 
 
 # ============================================================
-# LOGIN PAGE
+# LOGIN PAGE & USER
 # ============================================================
 
-@app.get(
-    "/login",
-    response_class=HTMLResponse
-)
-async def login_page(
-    request: Request
-):
+@app.get("/login", response_class=HTMLResponse)
+async def login_page(request: Request):
+    return render_page(request, ["login.html"])
 
-    return render_page(
-        request,
-        [
-            "login.html"
-        ]
-    )
-
-
-# ============================================================
-# LOGIN USER
-# ============================================================
 
 @app.post("/login")
 async def login_user(
@@ -859,117 +655,42 @@ async def login_user(
     email: str = Form(...),
     password: str = Form(...)
 ):
-
     try:
-        email = validate_email(email)
+        clean_email = validate_email(email)
     except ValueError:
-        return HTMLResponse(
-            "Invalid email or password.",
-            status_code=401
-        )
+        return HTMLResponse("Invalid email or password.", status_code=401)
 
     if len(password) > 256:
-        return HTMLResponse(
-            "Invalid email or password.",
-            status_code=401
-        )
+        return HTMLResponse("Invalid email or password.", status_code=401)
 
-
-    # --------------------------------------------------------
-    # FIND USER
-    # --------------------------------------------------------
-
-    user = database.get_user_by_email(
-        email
-    )
-
-
+    user = database.get_user_by_email(clean_email)
     if not user:
+        return HTMLResponse("Invalid email or password.", status_code=401)
 
-        return HTMLResponse(
-            "Invalid email or password.",
-            status_code=401
-        )
-
-
-    # --------------------------------------------------------
-    # VERIFY PASSWORD
-    # --------------------------------------------------------
-
-    if not verify_password(
-        password,
-        user["password_hash"]
-    ):
-
-        return HTMLResponse(
-            "Invalid email or password.",
-            status_code=401
-        )
-
-
-    # --------------------------------------------------------
-    # UPGRADE LEGACY/WEAKER PASSWORD HASH
-    # --------------------------------------------------------
+    if not verify_password(password, user["password_hash"]):
+        return HTMLResponse("Invalid email or password.", status_code=401)
 
     if password_needs_rehash(user["password_hash"]):
         try:
-            database.update_user_password_hash(
-                user["id"],
-                hash_password(password)
-            )
+            database.update_user_password_hash(user["id"], hash_password(password))
         except Exception as e:
-            # A valid login should not fail just because the optional
-            # password-rehash update could not be written.
             print("PASSWORD REHASH ERROR:", e)
-
-
-    # --------------------------------------------------------
-    # CREATE SESSION
-    # --------------------------------------------------------
 
     request.session.clear()
     request.session["session_version"] = 1
     request.session["login_at"] = int(time.time())
-
     request.session["user_id"] = user["id"]
-
     request.session["role"] = user["role"]
-
     request.session["name"] = user["name"]
-
     request.session["email"] = user["email"]
 
+    if user_has_role(user, "provider"):
+        return RedirectResponse("/provider-dashboard", status_code=303)
 
-    # --------------------------------------------------------
-    # REDIRECT
-    # --------------------------------------------------------
+    if user_has_role(user, "receiver"):
+        return RedirectResponse("/receiver-dashboard", status_code=303)
 
-    if user_has_role(
-        user,
-        "provider"
-    ):
-
-        return RedirectResponse(
-            "/provider-dashboard",
-            status_code=303
-        )
-
-
-    if user_has_role(
-        user,
-        "receiver"
-    ):
-
-        return RedirectResponse(
-            "/receiver-dashboard",
-            status_code=303
-        )
-
-
-    return RedirectResponse(
-        "/",
-        status_code=303
-    )
+    return RedirectResponse("/", status_code=303)
 
 
 # ============================================================
@@ -977,16 +698,9 @@ async def login_user(
 # ============================================================
 
 @app.get("/logout")
-async def logout(
-    request: Request
-):
-
+async def logout(request: Request):
     request.session.clear()
-
-    response = RedirectResponse(
-        "/login",
-        status_code=303
-    )
+    response = RedirectResponse("/login", status_code=303)
     response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -995,124 +709,47 @@ async def logout(
 # PROVIDER DASHBOARD
 # ============================================================
 
-@app.get(
-    "/provider-dashboard",
-    response_class=HTMLResponse
-)
-async def provider_dashboard(
-    request: Request
-):
-
+@app.get("/provider-dashboard", response_class=HTMLResponse)
+async def provider_dashboard(request: Request):
     user = require_login(request)
-
     if not user:
-
-        return RedirectResponse(
-            "/login",
-            status_code=303
-        )
-
-
-    if not user_has_role(
-        user,
-        "provider"
-    ):
-
-        return RedirectResponse(
-            "/receiver-dashboard",
-            status_code=303
-        )
-
-
-    # --------------------------------------------------------
-    # FOOD
-    # --------------------------------------------------------
+        return RedirectResponse("/login", status_code=303)
+    if not user_has_role(user, "provider"):
+        return RedirectResponse("/receiver-dashboard", status_code=303)
 
     try:
-
-        food = database.get_available_food()
-
-        # SECURITY: provider dashboard must only expose food
-        # posted by the currently logged-in provider.
-        filtered_food = []
-
-        for item in food:
-
-            item = dict(item)
-
-            provider_id = item.get("provider_id")
-
-            if provider_id is not None and str(provider_id) == str(user["id"]):
-                filtered_food.append(item)
-
-        food = filtered_food
-
+        food = [
+            dict(item)
+            for item in database.get_available_food()
+            if dict(item).get("provider_id") is not None
+            and str(dict(item).get("provider_id")) == str(user["id"])
+        ]
     except Exception:
-
         food = []
 
-
-    # --------------------------------------------------------
-    # REQUESTS
-    # --------------------------------------------------------
-
     try:
-
-        all_requests = database.get_food_requests()
-
-        # SECURITY: provider can only see requests for food
-        # owned by that provider.
+        food_requests = [
+            dict(item)
+            for item in database.get_food_requests()
+            if dict(item).get("provider_id") is not None
+            and str(dict(item).get("provider_id")) == str(user["id"])
+        ]
+    except Exception:
         food_requests = []
 
-        for item in all_requests:
-
-            item = dict(item)
-
-            provider_id = item.get("provider_id")
-
-            if provider_id is not None and str(provider_id) == str(user["id"]):
-                food_requests.append(item)
-
-    except Exception:
-
-        food_requests = []
-
-
-    # --------------------------------------------------------
-    # NOTIFICATIONS
-    # --------------------------------------------------------
-
     try:
-
-        notifications = database.get_notifications(
-            user["id"]
-        )
-
+        notifications = database.get_notifications(user["id"])
     except Exception:
-
         notifications = []
 
-
     try:
-
-        unread_count = database.get_unread_notification_count(
-            user["id"]
-        )
-
+        unread_count = database.get_unread_notification_count(user["id"])
     except Exception:
-
         unread_count = 0
 
-
     return render_page(
-
         request,
-
-        [
-            "provider.html",
-            "provider_dashboard.html"
-        ],
-
+        ["provider.html", "provider_dashboard.html"],
         {
             "user": user,
             "food": food,
@@ -1121,171 +758,66 @@ async def provider_dashboard(
             "notifications": notifications,
             "unread_count": unread_count
         }
-
     )
 
-
-# ============================================================
-# PROVIDER URL COMPATIBILITY
-# ============================================================
 
 @app.get("/provider")
 async def provider_alias(request: Request):
-
-    return RedirectResponse(
-        "/provider-dashboard",
-        status_code=303
-    )
+    return RedirectResponse("/provider-dashboard", status_code=303)
 
 
 # ============================================================
 # RECEIVER DASHBOARD
 # ============================================================
 
-@app.get(
-    "/receiver-dashboard",
-    response_class=HTMLResponse
-)
-async def receiver_dashboard(
-    request: Request
-):
-
+@app.get("/receiver-dashboard", response_class=HTMLResponse)
+async def receiver_dashboard(request: Request):
     user = require_login(request)
-
     if not user:
-
-        return RedirectResponse(
-            "/login",
-            status_code=303
-        )
-
-
-    if not user_has_role(
-        user,
-        "receiver"
-    ):
-
-        return RedirectResponse(
-            "/provider-dashboard",
-            status_code=303
-        )
-
-
-    # --------------------------------------------------------
-    # AVAILABLE FOOD
-    # --------------------------------------------------------
+        return RedirectResponse("/login", status_code=303)
+    if not user_has_role(user, "receiver"):
+        return RedirectResponse("/provider-dashboard", status_code=303)
 
     try:
-
         food = database.get_available_food()
-
     except Exception:
-
         food = []
 
-
-    # --------------------------------------------------------
-    # REQUESTS
-    # --------------------------------------------------------
-
     try:
-
         all_requests = database.get_food_requests()
-
     except Exception:
-
         all_requests = []
 
-
-    # --------------------------------------------------------
-    # FILTER RECEIVER REQUESTS
-    # --------------------------------------------------------
-
     receiver_requests = []
-
     for item in all_requests:
-
         item = dict(item)
-
-        receiver_id = item.get(
-            "receiver_id"
-        )
-
-        receiver_name = item.get(
-            "receiver_name"
-        )
+        receiver_id = item.get("receiver_id")
+        receiver_name = item.get("receiver_name")
 
         if receiver_id is not None:
-
-            if str(receiver_id) == str(
-                user["id"]
-            ):
-
-                receiver_requests.append(
-                    item
-                )
-
-        elif receiver_name:
-
-            if receiver_name.lower() == str(
-                user["name"]
-            ).lower():
-
-                receiver_requests.append(
-                    item
-                )
-
-
-    # --------------------------------------------------------
-    # NOTIFICATIONS
-    # --------------------------------------------------------
+            if str(receiver_id) == str(user["id"]):
+                receiver_requests.append(item)
+        elif receiver_name and receiver_name.lower() == str(user["name"]).lower():
+            receiver_requests.append(item)
 
     try:
-
-        notifications = database.get_notifications(
-            user["id"]
-        )
-
+        notifications = database.get_notifications(user["id"])
     except Exception:
-
         notifications = []
 
-
     try:
-
-        unread_count = database.get_unread_notification_count(
-            user["id"]
-        )
-
+        unread_count = database.get_unread_notification_count(user["id"])
     except Exception:
-
         unread_count = 0
 
-
-    # --------------------------------------------------------
-    # RECEIVER LOCATION
-    # --------------------------------------------------------
-
     try:
-
-        receiver_location = database.get_receiver_location(
-            user["id"]
-        )
-
+        receiver_location = database.get_receiver_location(user["id"])
     except Exception:
-
         receiver_location = None
 
-
     return render_page(
-
         request,
-
-        [
-            "receiver.html",
-            "receiver_dashboard.html"
-        ],
-
+        ["receiver.html", "receiver_dashboard.html"],
         {
             "user": user,
             "food": food,
@@ -1295,328 +827,96 @@ async def receiver_dashboard(
             "unread_count": unread_count,
             "receiver_location": receiver_location
         }
-
     )
 
-
-# ============================================================
-# RECEIVER URL COMPATIBILITY
-# ============================================================
 
 @app.get("/receiver")
 async def receiver_alias(request: Request):
-
-    return RedirectResponse(
-        "/receiver-dashboard",
-        status_code=303
-    )
+    return RedirectResponse("/receiver-dashboard", status_code=303)
 
 
 # ============================================================
-# ADD FOOD PAGE
+# ADD FOOD PAGE & FORM
 # ============================================================
 
-@app.get(
-    "/add-food",
-    response_class=HTMLResponse
-)
-async def add_food_page(
-    request: Request
-):
-
+@app.get("/add-food", response_class=HTMLResponse)
+async def add_food_page(request: Request):
     user = require_login(request)
-
     if not user:
+        return RedirectResponse("/login", status_code=303)
+    if not user_has_role(user, "provider"):
+        return RedirectResponse("/receiver-dashboard", status_code=303)
 
-        return RedirectResponse(
-            "/login",
-            status_code=303
-        )
+    return render_page(request, ["add_food.html", "add-food.html"], {"user": user})
 
-
-    if not user_has_role(
-        user,
-        "provider"
-    ):
-
-        return RedirectResponse(
-            "/receiver-dashboard",
-            status_code=303
-        )
-
-
-    return render_page(
-        request,
-        [
-            "add_food.html",
-            "add-food.html"
-        ],
-        {
-            "user": user
-        }
-    )
-
-
-# ============================================================
-# ADD FOOD - FORM
-# ============================================================
 
 @app.post("/post-food")
-async def post_food(
-    request: Request
-):
-
+async def post_food(request: Request):
     user = require_login(request)
-
     if not user:
-
-        return JSONResponse(
-            status_code=401,
-            content={
-                "success": False,
-                "message": "Please login first."
-            }
-        )
-
-
-    if not user_has_role(
-        user,
-        "provider"
-    ):
-
-        return JSONResponse(
-            status_code=403,
-            content={
-                "success": False,
-                "message": "Only providers can post food."
-            }
-        )
-
-
-    # --------------------------------------------------------
-    # READ FORM OR JSON
-    # --------------------------------------------------------
+        return JSONResponse(status_code=401, content={"success": False, "message": "Please login first."})
+    if not user_has_role(user, "provider"):
+        return JSONResponse(status_code=403, content={"success": False, "message": "Only providers can post food."})
 
     try:
-
-        content_type = request.headers.get(
-            "content-type",
-            ""
-        )
-
+        content_type = request.headers.get("content-type", "")
         if "application/json" in content_type:
-
             data = await request.json()
-
         else:
-
             form = await request.form()
-
             data = dict(form)
-
-    except Exception as e:
-
-        return JSONResponse(
-            status_code=400,
-            content={
-                "success": False,
-                "message": "Invalid request data."
-            }
-        )
-
-
-    # --------------------------------------------------------
-    # GET VALUES
-    # --------------------------------------------------------
+    except Exception:
+        return JSONResponse(status_code=400, content={"success": False, "message": "Invalid request data."})
 
     try:
         food_name = sanitize_text(data.get("food_name", ""), 100)
         quantity = sanitize_text(data.get("quantity", ""), 50)
         food_type = sanitize_text(data.get("food_type", ""), 50)
-        available_until = sanitize_text(
-            data.get("available_until", ""),
-            40
-        )
-        provider_name = sanitize_text(
-            data.get("provider_name", user["name"]),
-            100
-        )
+        available_until = sanitize_text(data.get("available_until", ""), 40)
+        provider_name = sanitize_text(data.get("provider_name", user["name"]), 100)
         location = sanitize_text(data.get("location", ""), 250)
         contact = validate_phone(data.get("contact", ""))
     except ValueError as e:
-        return JSONResponse(
-            status_code=400,
-            content={
-                "success": False,
-                "message": str(e)
-            }
-        )
+        return JSONResponse(status_code=400, content={"success": False, "message": str(e)})
 
-
-    latitude = data.get(
-        "latitude"
-    )
-
-    longitude = data.get(
-        "longitude"
-    )
-
-
-    # --------------------------------------------------------
-    # CONVERT GPS
-    # --------------------------------------------------------
+    lat_raw = data.get("latitude")
+    lon_raw = data.get("longitude")
 
     try:
-
-        latitude = (
-            float(latitude)
-            if latitude not in [
-                None,
-                "",
-                "null"
-            ]
-            else None
-        )
-
+        latitude = float(lat_raw) if lat_raw not in [None, "", "null"] else None
     except Exception:
-
         latitude = None
 
-
     try:
-
-        longitude = (
-            float(longitude)
-            if longitude not in [
-                None,
-                "",
-                "null"
-            ]
-            else None
-        )
-
+        longitude = float(lon_raw) if lon_raw not in [None, "", "null"] else None
     except Exception:
-
         longitude = None
 
-
     try:
-        latitude, longitude = validate_coordinates(
-            latitude,
-            longitude
-        )
+        latitude, longitude = validate_coordinates(latitude, longitude)
     except ValueError as e:
-        return JSONResponse(
-            status_code=400,
-            content={
-                "success": False,
-                "message": str(e)
-            }
-        )
-
-
-    # --------------------------------------------------------
-    # VALIDATION
-    # --------------------------------------------------------
+        return JSONResponse(status_code=400, content={"success": False, "message": str(e)})
 
     if not food_name:
-
-        return JSONResponse(
-            status_code=400,
-            content={
-                "success": False,
-                "message": "Food name is required."
-            }
-        )
-
-
+        return JSONResponse(status_code=400, content={"success": False, "message": "Food name is required."})
     if not quantity:
+        return JSONResponse(status_code=400, content={"success": False, "message": "Quantity is required."})
 
-        return JSONResponse(
-            status_code=400,
-            content={
-                "success": False,
-                "message": "Quantity is required."
-            }
-        )
-
-
-    # SECURITY STEP 2.3 - positive quantity validation
-    # Supports values such as "10", "10 plates", or "5 kg".
-    try:
-        import re
-        quantity_match = re.search(
-            r"[-+]?\d+(?:\.\d+)?",
-            quantity
-        )
-
-        if not quantity_match:
-            raise ValueError
-
-        numeric_quantity = float(
-            quantity_match.group(0)
-        )
-
-        if numeric_quantity <= 0:
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "success": False,
-                    "message": "Quantity must be greater than zero."
-                }
-            )
-
-    except Exception:
-        return JSONResponse(
-            status_code=400,
-            content={
-                "success": False,
-                "message": "Quantity must contain a valid positive number."
-            }
-        )
-
+    quantity_match = re.search(r"[-+]?\d+(?:\.\d+)?", quantity)
+    if not quantity_match:
+        return JSONResponse(status_code=400, content={"success": False, "message": "Quantity must contain a valid positive number."})
+    if float(quantity_match.group(0)) <= 0:
+        return JSONResponse(status_code=400, content={"success": False, "message": "Quantity must be greater than zero."})
 
     if not food_type:
-
-        return JSONResponse(
-            status_code=400,
-            content={
-                "success": False,
-                "message": "Food type is required."
-            }
-        )
-
-
+        return JSONResponse(status_code=400, content={"success": False, "message": "Food type is required."})
     if not location:
-
-        return JSONResponse(
-            status_code=400,
-            content={
-                "success": False,
-                "message": "Location is required."
-            }
-        )
-
-
+        return JSONResponse(status_code=400, content={"success": False, "message": "Location is required."})
     if not contact:
-
-        return JSONResponse(
-            status_code=400,
-            content={
-                "success": False,
-                "message": "Contact is required."
-            }
-        )
-
-
-    # --------------------------------------------------------
-    # ADD FOOD
-    # --------------------------------------------------------
+        return JSONResponse(status_code=400, content={"success": False, "message": "Contact is required."})
 
     try:
-
         result = database.add_food(
-
             food_name=food_name,
             quantity=quantity,
             food_type=food_type,
@@ -1627,797 +927,259 @@ async def post_food(
             longitude=longitude,
             provider_id=user["id"],
             available_until=available_until
-
         )
-
     except TypeError:
-
-        # ----------------------------------------------------
-        # COMPATIBILITY WITH OLDER DATABASE
-        # ----------------------------------------------------
-
         try:
-
             result = database.add_food(
-
                 food_name,
-
                 quantity,
-
                 food_type,
-
                 available_until,
-
                 provider_name,
-
                 location,
-
                 contact
-
             )
-
         except Exception as e:
-
-            print(
-                "ADD FOOD ERROR:",
-                e
-            )
-
-            return JSONResponse(
-                status_code=500,
-                content={
-                    "success": False,
-                    "message": str(e)
-                }
-            )
-
+            print("ADD FOOD ERROR:", e)
+            return JSONResponse(status_code=500, content={"success": False, "message": str(e)})
     except Exception as e:
+        print("ADD FOOD ERROR:", e)
+        return JSONResponse(status_code=500, content={"success": False, "message": str(e)})
 
-        print(
-            "ADD FOOD ERROR:",
-            e
-        )
-
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "message": str(e)
-            }
-        )
-
-
-    # --------------------------------------------------------
-    # NORMALIZE RESULT
-    # --------------------------------------------------------
-
-    if isinstance(
-        result,
-        dict
-    ):
-
+    if isinstance(result, dict):
         response_data = result
-
     else:
-
         response_data = {
             "success": True,
             "food_id": result,
             "message": "Food posted successfully!"
         }
 
-
-    # --------------------------------------------------------
-    # LOCATION NOTIFICATION
-    # --------------------------------------------------------
-
-    if response_data.get(
-        "success"
-    ):
-
-        food_id = response_data.get(
-            "food_id"
-        )
-
-
+    if response_data.get("success"):
+        food_id = response_data.get("food_id")
         if food_id:
-
             try:
-
                 nearby_receivers = (
-                    database.get_nearby_receivers(
-                        latitude,
-                        longitude,
-                        10
-                    )
-                    if latitude is not None
-                    and longitude is not None
+                    database.get_nearby_receivers(latitude, longitude, 10)
+                    if latitude is not None and longitude is not None
                     else []
                 )
-
-
                 for receiver in nearby_receivers:
-
-                    receiver_id = receiver.get(
-                        "receiver_id",
-                        receiver.get("id")
-                    )
-
-
+                    receiver_id = receiver.get("receiver_id", receiver.get("id"))
                     if receiver_id:
-
                         database.create_notification(
-
                             receiver_id,
-
                             f"New food available nearby: {food_name}"
-
                         )
-
             except Exception as e:
+                print("FOOD NOTIFICATION ERROR:", e)
 
-                print(
-                    "FOOD NOTIFICATION ERROR:",
-                    e
-                )
-
-
-    return JSONResponse(
-        content=response_data
-    )
+    return JSONResponse(content=response_data)
 
 
 # ============================================================
-# AVAILABLE FOOD PAGE
+# AVAILABLE FOOD PAGES & APIS
 # ============================================================
 
-@app.get(
-    "/available-foods",
-    response_class=HTMLResponse
-)
-async def available_foods_page(
-    request: Request
-):
-
+@app.get("/available-foods", response_class=HTMLResponse)
+async def available_foods_page(request: Request):
     user = require_login(request)
-
     if not user:
-
-        return RedirectResponse(
-            "/login",
-            status_code=303
-        )
-
+        return RedirectResponse("/login", status_code=303)
 
     try:
-
         food = database.get_available_food()
-
     except Exception:
-
         food = []
 
-
     return render_page(
-
         request,
-
-        [
-            "available_foods.html",
-            "available-foods.html",
-            "find_food.html"
-        ],
-
-        {
-            "user": user,
-            "food": food
-        }
-
+        ["available_foods.html", "available-foods.html", "find_food.html"],
+        {"user": user, "food": food}
     )
 
-
-# ============================================================
-# AVAILABLE FOOD JSON
-# ============================================================
 
 @app.get("/available-foods-data")
 async def available_foods_data():
-
     try:
-
-        food = database.get_available_food()
-
-        return {
-            "success": True,
-            "food": food
-        }
-
+        return {"success": True, "food": database.get_available_food()}
     except Exception as e:
+        return JSONResponse(status_code=500, content={"success": False, "message": str(e)})
 
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "message": str(e)
-            }
-        )
-
-
-# ============================================================
-# API FOOD
-# ============================================================
 
 @app.get("/api/food")
 async def api_food():
-
     try:
-
-        food = database.get_available_food()
-
-        return {
-            "success": True,
-            "food": food
-        }
-
+        return {"success": True, "food": database.get_available_food()}
     except Exception as e:
+        return JSONResponse(status_code=500, content={"success": False, "message": str(e)})
 
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "message": str(e)
-            }
-        )
-
-
-# ============================================================
-# SINGLE FOOD API
-# ============================================================
 
 @app.get("/api/food/{food_id}")
-async def api_single_food(
-    food_id: int
-):
-
+async def api_single_food(food_id: int):
     try:
-
-        food = database.get_food_by_id(
-            food_id
-        )
-
+        food = database.get_food_by_id(food_id)
         if not food:
-
-            return JSONResponse(
-                status_code=404,
-                content={
-                    "success": False,
-                    "message": "Food not found."
-                }
-            )
-
-
-        return {
-            "success": True,
-            "food": food
-        }
-
+            return JSONResponse(status_code=404, content={"success": False, "message": "Food not found."})
+        return {"success": True, "food": food}
     except Exception as e:
-
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "message": str(e)
-            }
-        )
+        return JSONResponse(status_code=500, content={"success": False, "message": str(e)})
 
 
 # ============================================================
 # CREATE FOOD REQUEST
 # ============================================================
 
-async def process_food_request(
-    request: Request
-):
-
+async def process_food_request(request: Request):
     user = require_login(request)
-
     if not user:
-
-        return JSONResponse(
-            status_code=401,
-            content={
-                "success": False,
-                "message": "Please login first."
-            }
-        )
-
-
-    if not user_has_role(
-        user,
-        "receiver"
-    ):
-
-        return JSONResponse(
-            status_code=403,
-            content={
-                "success": False,
-                "message": "Only receivers can request food."
-            }
-        )
-
-
-    # --------------------------------------------------------
-    # READ JSON / FORM
-    # --------------------------------------------------------
+        return JSONResponse(status_code=401, content={"success": False, "message": "Please login first."})
+    if not user_has_role(user, "receiver"):
+        return JSONResponse(status_code=403, content={"success": False, "message": "Only receivers can request food."})
 
     try:
-
-        content_type = request.headers.get(
-            "content-type",
-            ""
-        )
-
+        content_type = request.headers.get("content-type", "")
         if "application/json" in content_type:
-
             data = await request.json()
-
         else:
-
             form = await request.form()
-
             data = dict(form)
-
     except Exception:
-
-        return JSONResponse(
-            status_code=400,
-            content={
-                "success": False,
-                "message": "Invalid request data."
-            }
-        )
-
-
-    # --------------------------------------------------------
-    # VALUES
-    # --------------------------------------------------------
+        return JSONResponse(status_code=400, content={"success": False, "message": "Invalid request data."})
 
     try:
-
-        food_id = int(
-            data.get("food_id")
-        )
-
+        food_id = int(data.get("food_id"))
+        if food_id <= 0:
+            raise ValueError
     except Exception:
-
-        return JSONResponse(
-            status_code=400,
-            content={
-                "success": False,
-                "message": "Invalid food ID."
-            }
-        )
-
+        return JSONResponse(status_code=400, content={"success": False, "message": "Invalid food ID."})
 
     try:
-        receiver_name = sanitize_text(
-            data.get("receiver_name", user["name"]),
-            100
-        )
-        receiver_contact = validate_phone(
-            data.get("receiver_contact", "")
-        )
+        receiver_name = sanitize_text(data.get("receiver_name", user["name"]), 100) or user["name"]
+        receiver_contact = validate_phone(data.get("receiver_contact", ""))
         receiver_organization = sanitize_text(
             data.get(
                 "receiver_organization",
-                data.get(
-                    "organization",
-                    user.get("organization", "FoodLoop Receiver")
-                )
+                data.get("organization", user.get("organization", "FoodLoop Receiver"))
             ),
             150
         )
     except ValueError as e:
-        return JSONResponse(
-            status_code=400,
-            content={
-                "success": False,
-                "message": str(e)
-            }
-        )
-
-
-    # --------------------------------------------------------
-    # VALIDATION
-    # --------------------------------------------------------
-
-    if not receiver_name:
-
-        receiver_name = user["name"]
-
+        return JSONResponse(status_code=400, content={"success": False, "message": str(e)})
 
     if not receiver_contact:
-
-        return JSONResponse(
-            status_code=400,
-            content={
-                "success": False,
-                "message": "Contact number is required."
-            }
-        )
-
-
-    # --------------------------------------------------------
-    # CREATE REQUEST
-    # --------------------------------------------------------
+        return JSONResponse(status_code=400, content={"success": False, "message": "Contact number is required."})
 
     try:
-
         result = database.create_food_request(
-
             food_id=food_id,
-
             receiver_name=receiver_name,
-
             receiver_contact=receiver_contact,
-
             receiver_organization=receiver_organization,
-
             receiver_id=user["id"]
-
         )
-
-    except TypeError:
-
-        # Compatibility with newer database versions
-
-        try:
-
-            result = database.create_food_request(
-
-                food_id=food_id,
-
-                receiver_name=receiver_name,
-
-                receiver_contact=receiver_contact,
-
-                receiver_organization=receiver_organization,
-
-                receiver_id=user["id"]
-
-            )
-
-        except Exception as e:
-
-            print(
-                "CREATE REQUEST ERROR:",
-                e
-            )
-
-            return JSONResponse(
-                status_code=500,
-                content={
-                    "success": False,
-                    "message": str(e)
-                }
-            )
-
     except Exception as e:
+        print("CREATE REQUEST ERROR:", e)
+        return JSONResponse(status_code=500, content={"success": False, "message": str(e)})
 
-        print(
-            "CREATE REQUEST ERROR:",
-            e
-        )
-
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "message": str(e)
-            }
-        )
-
-
-    # --------------------------------------------------------
-    # NOTIFY PROVIDER
-    # --------------------------------------------------------
-
-    if isinstance(
-        result,
-        dict
-    ) and result.get(
-        "success"
-    ):
-
+    if isinstance(result, dict) and result.get("success"):
         try:
-
-            food = database.get_food_by_id(
-                food_id
-            )
-
-
-            if food:
-
-                provider_id = food.get(
-                    "provider_id"
+            food = database.get_food_by_id(food_id)
+            if food and food.get("provider_id"):
+                database.create_notification(
+                    food.get("provider_id"),
+                    f"{receiver_name} requested your food: {food.get('food_name', '')}"
                 )
-
-
-                if provider_id:
-
-                    database.create_notification(
-
-                        provider_id,
-
-                        f"{receiver_name} requested your food: "
-                        f"{food.get('food_name', '')}"
-
-                    )
-
         except Exception as e:
+            print("PROVIDER NOTIFICATION ERROR:", e)
 
-            print(
-                "PROVIDER NOTIFICATION ERROR:",
-                e
-            )
+    if isinstance(result, dict):
+        return JSONResponse(content=result)
 
+    return JSONResponse(content={"success": True, "message": "Food request submitted successfully."})
 
-    if isinstance(
-        result,
-        dict
-    ):
-
-        return JSONResponse(
-            content=result
-        )
-
-
-    return JSONResponse(
-        content={
-            "success": True,
-            "message": "Food request submitted successfully."
-        }
-    )
-
-
-# ============================================================
-# REQUEST FOOD - PRIMARY API
-# ============================================================
 
 @app.post("/api/request-food")
-async def api_request_food(
-    request: Request
-):
+async def api_request_food(request: Request):
+    return await process_food_request(request)
 
-    return await process_food_request(
-        request
-    )
-
-
-# ============================================================
-# REQUEST FOOD - COMPATIBILITY API
-# ============================================================
 
 @app.post("/request-food")
-async def request_food(
-    request: Request
-):
-
-    return await process_food_request(
-        request
-    )
+async def request_food(request: Request):
+    return await process_food_request(request)
 
 
 # ============================================================
-# FOOD REQUESTS PAGE
+# FOOD REQUESTS PAGE & API
 # ============================================================
 
-@app.get(
-    "/food-requests",
-    response_class=HTMLResponse
-)
-async def food_requests_page(
-    request: Request
-):
-
-    user = require_login(request)
-
-    if not user:
-
-        return RedirectResponse(
-            "/login",
-            status_code=303
-        )
-
-
-    try:
-
-        requests = database.get_food_requests()
-
-    except Exception:
-
-        requests = []
-
-
-    # --------------------------------------------------------
-    # ROLE-BASED REQUEST FILTER
-    # --------------------------------------------------------
-
-    if user_has_role(
-        user,
-        "receiver"
-    ):
-
-        filtered = []
-
-        for item in requests:
-
+def _filter_requests_for_user(raw_requests, user):
+    filtered = []
+    if user_has_role(user, "receiver"):
+        for item in raw_requests:
             item = dict(item)
-
             if item.get("receiver_id") is not None:
-
                 if str(item["receiver_id"]) == str(user["id"]):
                     filtered.append(item)
-
             elif str(item.get("receiver_name", "")).lower() == str(user["name"]).lower():
                 filtered.append(item)
+        return filtered
 
-        requests = filtered
-
-    elif user_has_role(
-        user,
-        "provider"
-    ):
-
-        # SECURITY: providers must only see requests for their own food.
-        filtered = []
-
-        for item in requests:
-
+    if user_has_role(user, "provider"):
+        for item in raw_requests:
             item = dict(item)
             provider_id = item.get("provider_id")
-
             if provider_id is not None and str(provider_id) == str(user["id"]):
                 filtered.append(item)
+        return filtered
 
-        requests = filtered
+    return [dict(item) for item in raw_requests]
 
+
+@app.get("/food-requests", response_class=HTMLResponse)
+async def food_requests_page(request: Request):
+    user = require_login(request)
+    if not user:
+        return RedirectResponse("/login", status_code=303)
+
+    try:
+        requests_list = _filter_requests_for_user(database.get_food_requests(), user)
+    except Exception:
+        requests_list = []
 
     return render_page(
-
         request,
-
-        [
-            "food_requests.html",
-            "food-requests.html",
-            "requests.html"
-        ],
-
-        {
-            "user": user,
-            "food_requests": requests,
-            "requests": requests
-        }
-
+        ["food_requests.html", "food-requests.html", "requests.html"],
+        {"user": user, "food_requests": requests_list, "requests": requests_list}
     )
 
 
-# ============================================================
-# FOOD REQUESTS API
-# ============================================================
-
 @app.get("/api/food-requests")
-async def api_food_requests(
-    request: Request
-):
-
+async def api_food_requests(request: Request):
     user = require_login(request)
-
     if not user:
-
-        return JSONResponse(
-            status_code=401,
-            content={
-                "success": False,
-                "message": "Please login first."
-            }
-        )
-
+        return JSONResponse(status_code=401, content={"success": False, "message": "Please login first."})
 
     try:
-
-        requests = database.get_food_requests()
-
+        requests_list = _filter_requests_for_user(database.get_food_requests(), user)
     except Exception:
+        requests_list = []
 
-        requests = []
-
-
-    # --------------------------------------------------------
-    # ROLE-BASED REQUEST FILTER
-    # --------------------------------------------------------
-
-    if user_has_role(
-        user,
-        "receiver"
-    ):
-
-        filtered = []
-
-        for item in requests:
-
-            item = dict(item)
-            receiver_id = item.get("receiver_id")
-
-            if receiver_id is not None:
-
-                if str(receiver_id) == str(user["id"]):
-                    filtered.append(item)
-
-            elif str(item.get("receiver_name", "")).lower() == str(user["name"]).lower():
-                filtered.append(item)
-
-        requests = filtered
-
-    elif user_has_role(
-        user,
-        "provider"
-    ):
-
-        # SECURITY: provider API returns only requests for their own food.
-        filtered = []
-
-        for item in requests:
-
-            item = dict(item)
-            provider_id = item.get("provider_id")
-
-            if provider_id is not None and str(provider_id) == str(user["id"]):
-                filtered.append(item)
-
-        requests = filtered
-
-
-    return {
-        "success": True,
-        "requests": requests
-    }
+    return {"success": True, "requests": requests_list}
 
 
 # ============================================================
 # UPDATE FOOD REQUEST STATUS
 # ============================================================
 
-@app.post(
-    "/food-request/{request_id}/status"
-)
-async def update_food_request_status(
-    request: Request,
-    request_id: int
-):
-
+@app.post("/food-request/{request_id}/status")
+async def update_food_request_status(request: Request, request_id: int):
     user = require_login(request)
-
     if not user:
-        return JSONResponse(
-            status_code=401,
-            content={
-                "success": False,
-                "message": "Please login first."
-            }
-        )
-
+        return JSONResponse(status_code=401, content={"success": False, "message": "Please login first."})
     if not user_has_role(user, "provider"):
-        return JSONResponse(
-            status_code=403,
-            content={
-                "success": False,
-                "message": "Only providers can update requests."
-            }
-        )
+        return JSONResponse(status_code=403, content={"success": False, "message": "Only providers can update requests."})
 
-    # SECURITY: verify that this request belongs to the logged-in provider.
     conn = database.get_connection()
     try:
         row = conn.execute(
@@ -2434,22 +1196,10 @@ async def update_food_request_status(
         conn.close()
 
     if not row:
-        return JSONResponse(
-            status_code=404,
-            content={
-                "success": False,
-                "message": "Food request not found."
-            }
-        )
+        return JSONResponse(status_code=404, content={"success": False, "message": "Food request not found."})
 
     if str(row["provider_id"]) != str(user["id"]):
-        return JSONResponse(
-            status_code=403,
-            content={
-                "success": False,
-                "message": "You are not authorized to modify this request."
-            }
-        )
+        return JSONResponse(status_code=403, content={"success": False, "message": "You are not authorized to modify this request."})
 
     try:
         content_type = request.headers.get("content-type", "")
@@ -2462,32 +1212,15 @@ async def update_food_request_status(
     except Exception:
         status = ""
 
-    # Provider is allowed only to accept/reject. Collection is receiver action.
     if status not in ["accepted", "rejected"]:
-        return JSONResponse(
-            status_code=400,
-            content={
-                "success": False,
-                "message": "Provider can only accept or reject a request."
-            }
-        )
+        return JSONResponse(status_code=400, content={"success": False, "message": "Provider can only accept or reject a request."})
 
     try:
-        result = database.update_food_request_status(
-            request_id,
-            status
-        )
+        result = database.update_food_request_status(request_id, status)
     except Exception as e:
         print("UPDATE REQUEST STATUS ERROR:", e)
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "message": str(e)
-            }
-        )
+        return JSONResponse(status_code=500, content={"success": False, "message": str(e)})
 
-    # Notify the receiver after the provider decision.
     try:
         conn = database.get_connection()
         try:
@@ -2513,26 +1246,12 @@ async def update_food_request_status(
 # MARK FOOD COLLECTED
 # ============================================================
 
-@app.post(
-    "/food/{food_id}/collected"
-)
-async def mark_food_collected(
-    request: Request,
-    food_id: int
-):
-
+@app.post("/food/{food_id}/collected")
+async def mark_food_collected(request: Request, food_id: int):
     user = require_login(request)
-
     if not user:
-        return JSONResponse(
-            status_code=401,
-            content={
-                "success": False,
-                "message": "Please login first."
-            }
-        )
+        return JSONResponse(status_code=401, content={"success": False, "message": "Please login first."})
 
-    # SECURITY: only the receiver who owns the accepted request can collect it.
     conn = database.get_connection()
     try:
         row = conn.execute(
@@ -2550,50 +1269,22 @@ async def mark_food_collected(
         conn.close()
 
     if not row:
-        return JSONResponse(
-            status_code=409,
-            content={
-                "success": False,
-                "message": "This food does not have an accepted request."
-            }
-        )
-
+        return JSONResponse(status_code=409, content={"success": False, "message": "This food does not have an accepted request."})
     if not user_has_role(user, "receiver"):
-        return JSONResponse(
-            status_code=403,
-            content={
-                "success": False,
-                "message": "Only the requesting receiver can collect food."
-            }
-        )
-
+        return JSONResponse(status_code=403, content={"success": False, "message": "Only the requesting receiver can collect food."})
     if row["receiver_id"] is None or str(row["receiver_id"]) != str(user["id"]):
-        return JSONResponse(
-            status_code=403,
-            content={
-                "success": False,
-                "message": "You are not authorized to collect this food."
-            }
-        )
+        return JSONResponse(status_code=403, content={"success": False, "message": "You are not authorized to collect this food."})
 
     try:
         result = database.mark_food_collected(food_id)
     except Exception as e:
         print("MARK COLLECTED ERROR:", e)
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "message": str(e)
-            }
-        )
+        return JSONResponse(status_code=500, content={"success": False, "message": str(e)})
 
-    # Notify provider that the food was collected.
     try:
-        provider_id = row["provider_id"]
-        if provider_id:
+        if row["provider_id"]:
             database.create_notification(
-                provider_id,
+                row["provider_id"],
                 "Your food has been collected successfully."
             )
     except Exception as e:
@@ -2607,334 +1298,82 @@ async def mark_food_collected(
 # ============================================================
 
 @app.get("/notifications")
-async def notifications(
-    request: Request
-):
-
+async def notifications(request: Request):
     user = require_login(request)
-
     if not user:
-
-        return JSONResponse(
-            status_code=401,
-            content={
-                "success": False,
-                "message": "Please login first."
-            }
-        )
-
-
+        return JSONResponse(status_code=401, content={"success": False, "message": "Please login first."})
     try:
-
-        items = database.get_notifications(
-            user["id"]
-        )
-
+        items = database.get_notifications(user["id"])
     except Exception:
-
         items = []
+    return {"success": True, "notifications": items}
 
-
-    return {
-        "success": True,
-        "notifications": items
-    }
-
-
-# ============================================================
-# NOTIFICATION COUNT
-# ============================================================
 
 @app.get("/notifications/count")
-async def notification_count(
-    request: Request
-):
-
+async def notification_count(request: Request):
     user = require_login(request)
-
     if not user:
-
-        return JSONResponse(
-            status_code=401,
-            content={
-                "success": False,
-                "count": 0
-            }
-        )
-
-
+        return JSONResponse(status_code=401, content={"success": False, "count": 0})
     try:
-
-        count = database.get_unread_notification_count(
-            user["id"]
-        )
-
+        count = database.get_unread_notification_count(user["id"])
     except Exception:
-
         count = 0
+    return {"success": True, "count": count}
 
 
-    return {
-        "success": True,
-        "count": count
-    }
-
-
-# ============================================================
-# MARK NOTIFICATION READ
-# ============================================================
-
-@app.post(
-    "/notifications/{notification_id}/read"
-)
-async def mark_notification_read(
-    request: Request,
-    notification_id: int
-):
-
+@app.post("/notifications/{notification_id}/read")
+async def mark_notification_read(request: Request, notification_id: int):
     user = require_login(request)
-
     if not user:
-
-        return JSONResponse(
-            status_code=401,
-            content={
-                "success": False,
-                "message": "Please login first."
-            }
-        )
-
-
+        return JSONResponse(status_code=401, content={"success": False, "message": "Please login first."})
     try:
-
-        result = database.mark_notification_read(
-            notification_id,
-            user["id"]
-        )
-
+        result = database.mark_notification_read(notification_id, user["id"])
     except Exception as e:
-
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "message": str(e)
-            }
-        )
+        return JSONResponse(status_code=500, content={"success": False, "message": str(e)})
+    return JSONResponse(content=result)
 
 
-    return JSONResponse(
-        content=result
-    )
-
-
-# ============================================================
-# MARK ALL NOTIFICATIONS READ
-# ============================================================
-
-@app.post(
-    "/notifications/read-all"
-)
-async def mark_all_notifications_read(
-    request: Request
-):
-
+@app.post("/notifications/read-all")
+async def mark_all_notifications_read(request: Request):
     user = require_login(request)
-
     if not user:
-
-        return JSONResponse(
-            status_code=401,
-            content={
-                "success": False,
-                "message": "Please login first."
-            }
-        )
-
-
+        return JSONResponse(status_code=401, content={"success": False, "message": "Please login first."})
     try:
-
-        result = database.mark_all_notifications_read(
-            user["id"]
-        )
-
+        result = database.mark_all_notifications_read(user["id"])
     except Exception as e:
-
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "message": str(e)
-            }
-        )
-
-
-    return JSONResponse(
-        content=result
-    )
+        return JSONResponse(status_code=500, content={"success": False, "message": str(e)})
+    return JSONResponse(content=result)
 
 
 # ============================================================
-# SAVE RECEIVER LOCATION
+# RECEIVER LOCATION ROUTES
 # ============================================================
 
 @app.post("/receiver-location")
-async def receiver_location(
-    request: Request
-):
-
+async def receiver_location(request: Request):
     user = require_login(request)
-
     if not user:
-
-        return JSONResponse(
-            status_code=401,
-            content={
-                "success": False,
-                "message": "Please login first."
-            }
-        )
-
-
-    if not user_has_role(
-        user,
-        "receiver"
-    ):
-
-        return JSONResponse(
-            status_code=403,
-            content={
-                "success": False,
-                "message": "Only receivers can save location."
-            }
-        )
-
-
-    # --------------------------------------------------------
-    # READ JSON
-    # --------------------------------------------------------
+        return JSONResponse(status_code=401, content={"success": False, "message": "Please login first."})
+    if not user_has_role(user, "receiver"):
+        return JSONResponse(status_code=403, content={"success": False, "message": "Only receivers can save location."})
 
     try:
-
         data = await request.json()
-
     except Exception:
-
-        return JSONResponse(
-            status_code=400,
-            content={
-                "success": False,
-                "message": "Invalid location data."
-            }
-        )
-
-
-    # --------------------------------------------------------
-    # VALUES
-    # --------------------------------------------------------
+        return JSONResponse(status_code=400, content={"success": False, "message": "Invalid location data."})
 
     try:
-
-        latitude = float(
-            data.get("latitude")
-        )
-
-        longitude = float(
-            data.get("longitude")
-        )
-
-    except Exception:
-
-        return JSONResponse(
-            status_code=400,
-            content={
-                "success": False,
-                "message": "Invalid latitude or longitude."
-            }
-        )
-
-
-    if latitude < -90 or latitude > 90:
-
-        return JSONResponse(
-            status_code=400,
-            content={
-                "success": False,
-                "message": "Invalid latitude."
-            }
-        )
-
-
-    if longitude < -180 or longitude > 180:
-
-        return JSONResponse(
-            status_code=400,
-            content={
-                "success": False,
-                "message": "Invalid longitude."
-            }
-        )
-
-
-    if not math.isfinite(latitude) or not math.isfinite(longitude):
-        return JSONResponse(
-            status_code=400,
-            content={
-                "success": False,
-                "message": "Invalid latitude or longitude."
-            }
-        )
-
-
-    # --------------------------------------------------------
-    # SAVE
-    # --------------------------------------------------------
+        latitude, longitude = validate_coordinates(data.get("latitude"), data.get("longitude"))
+        if latitude is None or longitude is None:
+            raise ValueError("Latitude and longitude are required.")
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"success": False, "message": str(e)})
 
     try:
-
-        try:
-
-            result = database.save_receiver_location(
-
-                user["id"],
-
-                user["name"],
-
-                latitude,
-
-                longitude
-
-            )
-
-        except TypeError:
-
-            result = database.save_receiver_location(
-
-                receiver_id=user["id"],
-
-                receiver_name=user["name"],
-
-                latitude=latitude,
-
-                longitude=longitude
-
-            )
-
+        database.save_receiver_location(user["id"], user["name"], latitude, longitude)
     except Exception as e:
-
-        print(
-            "SAVE RECEIVER LOCATION ERROR:",
-            e
-        )
-
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "message": str(e)
-            }
-        )
-
+        print("SAVE RECEIVER LOCATION ERROR:", e)
+        return JSONResponse(status_code=500, content={"success": False, "message": str(e)})
 
     return JSONResponse(
         content={
@@ -2946,132 +1385,52 @@ async def receiver_location(
     )
 
 
-# ============================================================
-# GET RECEIVER LOCATION
-# ============================================================
-
-@app.get(
-    "/receiver-location/{receiver_name}"
-)
-async def get_receiver_location(
-    receiver_name: str
-):
-
+@app.get("/receiver-location/{receiver_name}")
+async def get_receiver_location(receiver_name: str):
     try:
-
-        location = database.get_receiver_location(
-            receiver_name
-        )
-
+        if hasattr(database, "get_receiver_location_by_name"):
+            location = database.get_receiver_location_by_name(receiver_name)
+        else:
+            location = database.get_receiver_location(receiver_name)
     except Exception:
-
         location = None
 
-
     if not location:
+        return JSONResponse(status_code=404, content={"success": False, "message": "Receiver location not found."})
 
-        return JSONResponse(
-            status_code=404,
-            content={
-                "success": False,
-                "message": "Receiver location not found."
-            }
-        )
+    return {"success": True, "location": location}
 
-
-    return {
-        "success": True,
-        "location": location
-    }
-
-
-# ============================================================
-# MY LOCATION
-# ============================================================
 
 @app.get("/my-location")
-async def my_location(
-    request: Request
-):
-
+async def my_location(request: Request):
     user = require_login(request)
-
     if not user:
-
-        return JSONResponse(
-            status_code=401,
-            content={
-                "success": False,
-                "message": "Please login first."
-            }
-        )
-
+        return JSONResponse(status_code=401, content={"success": False, "message": "Please login first."})
 
     try:
-
-        location = database.get_receiver_location(
-            user["id"]
-        )
-
+        location = database.get_receiver_location(user["id"])
     except Exception:
-
         location = None
 
-
     if not location:
+        return {"success": False, "message": "Location not saved yet."}
 
-        return {
-            "success": False,
-            "message": "Location not saved yet."
-        }
+    return {"success": True, "location": location}
 
-
-    return {
-        "success": True,
-        "location": location
-    }
-
-
-# ============================================================
-# ALL RECEIVER LOCATIONS
-# ============================================================
 
 @app.get("/receiver-locations")
-async def receiver_locations(
-    request: Request
-):
-
+async def receiver_locations(request: Request):
     user = require_login(request)
-
     if not user:
-
-        return JSONResponse(
-            status_code=401,
-            content={
-                "success": False,
-                "message": "Please login first."
-            }
-        )
-
+        return JSONResponse(status_code=401, content={"success": False, "message": "Please login first."})
 
     try:
-
         locations = database.get_all_receiver_locations()
-
     except Exception:
-
         locations = []
 
+    return {"success": True, "locations": locations}
 
-    return {
-        "success": True,
-        "locations": locations
-    }
-
-
-# ============================================================
-# NEARBY RECEIVERS
-# ============================================================
 
 @app.get("/nearby-receivers")
 async def nearby_receivers(
@@ -3080,164 +1439,59 @@ async def nearby_receivers(
     food_longitude: float = Query(...),
     radius: float = Query(10)
 ):
-
     user = require_login(request)
-
     if not user:
-
-        return JSONResponse(
-            status_code=401,
-            content={
-                "success": False,
-                "message": "Please login first."
-            }
-        )
-
+        return JSONResponse(status_code=401, content={"success": False, "message": "Please login first."})
 
     if radius <= 0:
-
         radius = 10
-
-
     if radius > 100:
-
         radius = 100
 
-
     try:
-
-        receivers = database.get_nearby_receivers(
-
-            food_latitude,
-
-            food_longitude,
-
-            radius
-
-        )
-
+        receivers = database.get_nearby_receivers(food_latitude, food_longitude, radius)
     except Exception as e:
+        return JSONResponse(status_code=500, content={"success": False, "message": str(e)})
 
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "message": str(e)
-            }
-        )
-
-
-    return {
-        "success": True,
-        "radius_km": radius,
-        "receivers": receivers
-    }
+    return {"success": True, "radius_km": radius, "receivers": receivers}
 
 
 # ============================================================
-# USER API
+# USER APIS
 # ============================================================
 
 @app.get("/api/user/{user_id}")
-async def api_user(
-    request: Request,
-    user_id: int
-):
-
+async def api_user(request: Request, user_id: int):
     user = require_login(request)
-
     if not user:
-
-        return JSONResponse(
-            status_code=401,
-            content={
-                "success": False,
-                "message": "Please login first."
-            }
-        )
-
+        return JSONResponse(status_code=401, content={"success": False, "message": "Please login first."})
 
     try:
-
-        target_user = database.get_user_by_id(
-            user_id
-        )
-
+        target_user = database.get_user_by_id(user_id)
     except Exception:
-
         target_user = None
 
-
     if not target_user:
+        return JSONResponse(status_code=404, content={"success": False, "message": "User not found."})
 
-        return JSONResponse(
-            status_code=404,
-            content={
-                "success": False,
-                "message": "User not found."
-            }
-        )
+    target_user = dict(target_user)
+    target_user.pop("password_hash", None)
+    return {"success": True, "user": target_user}
 
-
-    # --------------------------------------------------------
-    # DON'T EXPOSE PASSWORD
-    # --------------------------------------------------------
-
-    target_user = dict(
-        target_user
-    )
-
-    target_user.pop(
-        "password_hash",
-        None
-    )
-
-
-    return {
-        "success": True,
-        "user": target_user
-    }
-
-
-# ============================================================
-# CURRENT USER API
-# ============================================================
 
 @app.get("/api/me")
-async def api_me(
-    request: Request
-):
-
+async def api_me(request: Request):
     user = require_login(request)
-
     if not user:
+        return JSONResponse(status_code=401, content={"success": False, "message": "Not logged in."})
 
-        return JSONResponse(
-            status_code=401,
-            content={
-                "success": False,
-                "message": "Not logged in."
-            }
-        )
-
-
-    user = dict(user)
-
-    user.pop(
-        "password_hash",
-        None
-    )
-
-
-    return {
-        "success": True,
-        "user": user
-    }
+    user_dict = dict(user)
+    user_dict.pop("password_hash", None)
+    return {"success": True, "user": user_dict}
 
 
 # ============================================================
-# RULE-BASED AI MATCHING
-# EXISTING FALLBACK SYSTEM
+# RULE-BASED AI MATCHING (FALLBACK)
 # ============================================================
 
 @app.get("/api/ai-matches")
@@ -3247,253 +1501,75 @@ async def ai_matches(
     max_distance: float = 10,
     needed_quantity: str = ""
 ):
-
     user = require_login(request)
-
     if not user:
-
-        return JSONResponse(
-            status_code=401,
-            content={
-                "success": False,
-                "message": "Please login first."
-            }
-        )
-
-
-    if not user_has_role(
-        user,
-        "receiver"
-    ):
-
-        return JSONResponse(
-            status_code=403,
-            content={
-                "success": False,
-                "message": "Only receivers can use food matching."
-            }
-        )
-
-
-    # --------------------------------------------------------
-    # GET LOCATION
-    # --------------------------------------------------------
+        return JSONResponse(status_code=401, content={"success": False, "message": "Please login first."})
+    if not user_has_role(user, "receiver"):
+        return JSONResponse(status_code=403, content={"success": False, "message": "Only receivers can use food matching."})
 
     try:
-
-        location = database.get_receiver_location(
-            user["id"]
-        )
-
+        location = database.get_receiver_location(user["id"])
     except Exception:
-
         location = None
 
-
     if not location:
-
-        return JSONResponse(
-            status_code=400,
-            content={
-                "success": False,
-                "message": "Please share your location first."
-            }
-        )
-
+        return JSONResponse(status_code=400, content={"success": False, "message": "Please share your location first."})
 
     try:
-
-        receiver_lat = float(
-            location["latitude"]
-        )
-
-        receiver_lon = float(
-            location["longitude"]
-        )
-
+        receiver_lat = float(location["latitude"])
+        receiver_lon = float(location["longitude"])
     except Exception:
-
-        return JSONResponse(
-            status_code=400,
-            content={
-                "success": False,
-                "message": "Invalid receiver location."
-            }
-        )
-
-
-    # --------------------------------------------------------
-    # AVAILABLE FOOD
-    # --------------------------------------------------------
+        return JSONResponse(status_code=400, content={"success": False, "message": "Invalid receiver location."})
 
     try:
-
         foods = database.get_available_food()
-
     except Exception:
-
         foods = []
 
-
     matches = []
-
-
-    # --------------------------------------------------------
-    # CALCULATE MATCH
-    # --------------------------------------------------------
-
     for food in foods:
-
         try:
-
-            food_lat = food.get(
-                "latitude"
-            )
-
-            food_lon = food.get(
-                "longitude"
-            )
-
+            food_lat = food.get("latitude")
+            food_lon = food.get("longitude")
             if food_lat is None or food_lon is None:
                 continue
 
-
             distance = database.calculate_distance_km(
-
-                receiver_lat,
-
-                receiver_lon,
-
-                float(food_lat),
-
-                float(food_lon)
-
+                receiver_lat, receiver_lon, float(food_lat), float(food_lon)
             )
-
-
             if distance > max_distance:
                 continue
 
-
-            # ------------------------------------------------
-            # DISTANCE SCORE
-            # ------------------------------------------------
-
-            distance_score = max(
-                0,
-                100 - (
-                    distance /
-                    max_distance
-                ) * 100
-            )
-
-
-            # ------------------------------------------------
-            # FOOD TYPE SCORE
-            # ------------------------------------------------
-
-            if (
-                not food_type
-                or food_type.lower()
-                == "any food"
-            ):
-
+            distance_score = max(0, 100 - (distance / max_distance) * 100)
+            if not food_type or food_type.lower() == "any food":
                 type_score = 70
-
-            elif (
-                str(
-                    food.get(
-                        "food_type",
-                        ""
-                    )
-                ).lower()
-                == food_type.lower()
-            ):
-
+            elif str(food.get("food_type", "")).lower() == food_type.lower():
                 type_score = 100
-
             else:
-
                 type_score = 25
 
-
-            # ------------------------------------------------
-            # FINAL SCORE
-            # ------------------------------------------------
-
-            score = (
-
-                type_score * 0.6
-
-                +
-
-                distance_score * 0.4
-
-            )
-
-
+            score = type_score * 0.6 + distance_score * 0.4
             matches.append({
-
                 "food_id": food["id"],
-
                 "food_name": food["food_name"],
-
                 "food_type": food["food_type"],
-
                 "quantity": food["quantity"],
-
                 "provider_name": food["provider_name"],
-
-                "distance_km": round(
-                    distance,
-                    2
-                ),
-
+                "distance_km": round(distance, 2),
                 "latitude": food_lat,
-
                 "longitude": food_lon,
-
-                "score": round(
-                    score
-                ),
-
-                "reason":
-                    "Matched using food type "
-                    "and distance."
-
+                "score": round(score),
+                "reason": "Matched using food type and distance."
             })
-
         except Exception as e:
+            print("MATCH ERROR:", e)
 
-            print(
-                "MATCH ERROR:",
-                e
-            )
-
-
-    # --------------------------------------------------------
-    # SORT
-    # --------------------------------------------------------
-
-    matches.sort(
-        key=lambda item: item["score"],
-        reverse=True
-    )
-
-
-    return {
-
-        "success": True,
-
-        "ai_enabled": False,
-
-        "matches": matches
-
-    }
+    matches.sort(key=lambda item: item["score"], reverse=True)
+    return {"success": True, "ai_enabled": False, "matches": matches}
 
 
 # ============================================================
-# REAL GEMINI AI AGENT MATCHING
+# GEMINI AI AGENT MATCHING & MULTI-AGENT ROUTES
 # ============================================================
 
 @app.get("/api/ai-agent-matches")
@@ -3503,201 +1579,16 @@ async def ai_agent_matches(
     max_distance: float = 10,
     needed_quantity: str = ""
 ):
-
     user = require_login(request)
-
     if not user:
-
-        return JSONResponse(
-            status_code=401,
-            content={
-                "success": False,
-                "message": "Please login first."
-            }
-        )
-
-
-    if not user_has_role(
-        user,
-        "receiver"
-    ):
-
-        return JSONResponse(
-            status_code=403,
-            content={
-                "success": False,
-                "message":
-                    "Only receivers can use the AI agent."
-            }
-        )
-
-
-    # --------------------------------------------------------
-    # VALIDATE DISTANCE
-    # --------------------------------------------------------
-
-    try:
-
-        max_distance = float(
-            max_distance
-        )
-
-    except Exception:
-
-        max_distance = 10
-
-
-    if max_distance <= 0:
-
-        max_distance = 10
-
-
-    if max_distance > 50:
-
-        max_distance = 50
-
-
-    # --------------------------------------------------------
-    # AI AGENT CHECK
-    # --------------------------------------------------------
-
-    if not AI_AGENT_AVAILABLE:
-
-        return JSONResponse(
-            status_code=503,
-            content={
-                "success": False,
-                "ai_enabled": False,
-                "message":
-                    "AI agent is not available. "
-                    "Check ai_agent.py and installed packages."
-            }
-        )
-
-
-    # --------------------------------------------------------
-    # RUN GEMINI AGENT
-    # --------------------------------------------------------
-
-    try:
-
-        result = run_food_matching_agent(
-
-            receiver_id=user["id"],
-
-            food_type=food_type,
-
-            max_distance_km=max_distance,
-
-            needed_quantity=needed_quantity
-
-        )
-
-    except Exception as e:
-
-        print(
-            "AI AGENT ERROR:",
-            e
-        )
-
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "ai_enabled": True,
-                "message":
-                    "AI matching agent failed.",
-                "error": str(e)
-            }
-        )
-
-
-    # --------------------------------------------------------
-    # RETURN RESULT
-    # --------------------------------------------------------
-
-    return JSONResponse(
-        content=result
-    )
-
-
-# ============================================================
-# PHASE 3.3 - AI RECEIVER SELECTION AGENT (PRESERVED)
-# ============================================================
-
-@app.post("/api/ai-receiver-matches")
-async def ai_receiver_matches(
-    request: Request,
-    food_id: int,
-    max_distance: float = 10,
-):
-    user = require_login(request)
-
-    if not user:
-        return JSONResponse(
-            status_code=401,
-            content={
-                "success": False,
-                "message": "Please login first.",
-            },
-        )
-
-    if not user_has_role(user, "provider"):
-        return JSONResponse(
-            status_code=403,
-            content={
-                "success": False,
-                "message": "Only providers can use the receiver selection agent.",
-            },
-        )
-
-    # SECURITY: a provider may only ask the agent about food owned by them.
-    try:
-        food_id = int(food_id)
-    except Exception:
-        return JSONResponse(
-            status_code=400,
-            content={
-                "success": False,
-                "message": "Invalid food ID.",
-            },
-        )
-
-    if food_id <= 0:
-        return JSONResponse(
-            status_code=400,
-            content={
-                "success": False,
-                "message": "Invalid food ID.",
-            },
-        )
-
-    food = database.get_food_by_id(food_id)
-    if not food:
-        return JSONResponse(
-            status_code=404,
-            content={
-                "success": False,
-                "message": "Food listing not found.",
-            },
-        )
-
-    food = dict(food)
-    provider_id = food.get("provider_id")
-    if provider_id is None or str(provider_id) != str(user["id"]):
-        return JSONResponse(
-            status_code=403,
-            content={
-                "success": False,
-                "message": "You can only select receivers for your own food listings.",
-            },
-        )
+        return JSONResponse(status_code=401, content={"success": False, "message": "Please login first."})
+    if not user_has_role(user, "receiver"):
+        return JSONResponse(status_code=403, content={"success": False, "message": "Only receivers can use the AI agent."})
 
     try:
         max_distance = float(max_distance)
     except Exception:
         max_distance = 10
-
     if max_distance <= 0:
         max_distance = 10
     if max_distance > 50:
@@ -3709,33 +1600,67 @@ async def ai_receiver_matches(
             content={
                 "success": False,
                 "ai_enabled": False,
-                "message": "AI agent is not available. Check ai_agent.py and installed packages.",
-            },
+                "message": "AI agent is not available. Check ai_agent.py and installed packages."
+            }
         )
 
     try:
-        result = run_receiver_selection_agent(
-            food_id=food_id,
+        result = run_food_matching_agent(
+            receiver_id=user["id"],
+            food_type=food_type,
             max_distance_km=max_distance,
+            needed_quantity=needed_quantity
         )
-    except Exception as exc:
-        print("AI RECEIVER SELECTION ERROR:", exc)
+    except Exception as e:
+        print("AI AGENT ERROR:", e)
         return JSONResponse(
             status_code=500,
             content={
                 "success": False,
                 "ai_enabled": True,
-                "message": "Receiver selection agent failed.",
-                "error": str(exc),
-            },
+                "message": "AI matching agent failed.",
+                "error": str(e)
+            }
         )
 
     return JSONResponse(content=result)
 
 
-# ============================================================
-# PHASE 3.4 - AI NOTIFICATION AGENT
-# ============================================================
+@app.post("/api/ai-receiver-matches")
+async def ai_receiver_matches(request: Request, food_id: int, max_distance: float = 10):
+    user = require_login(request)
+    if not user:
+        return JSONResponse(status_code=401, content={"success": False, "message": "Please login first."})
+    if not user_has_role(user, "provider"):
+        return JSONResponse(status_code=403, content={"success": False, "message": "Only providers can use the receiver selection agent."})
+
+    if food_id <= 0:
+        return JSONResponse(status_code=400, content={"success": False, "message": "Invalid food ID."})
+
+    food = database.get_food_by_id(food_id)
+    if not food:
+        return JSONResponse(status_code=404, content={"success": False, "message": "Food listing not found."})
+
+    food = dict(food)
+    if food.get("provider_id") is None or str(food.get("provider_id")) != str(user["id"]):
+        return JSONResponse(status_code=403, content={"success": False, "message": "You can only select receivers for your own food listings."})
+
+    try:
+        max_distance = max(0.1, min(float(max_distance), 50))
+    except Exception:
+        max_distance = 10
+
+    if not AI_AGENT_AVAILABLE:
+        return JSONResponse(status_code=503, content={"success": False, "ai_enabled": False, "message": "AI agent is not available."})
+
+    try:
+        result = run_receiver_selection_agent(food_id=food_id, max_distance_km=max_distance)
+    except Exception as exc:
+        print("AI RECEIVER SELECTION ERROR:", exc)
+        return JSONResponse(status_code=500, content={"success": False, "ai_enabled": True, "message": "Receiver selection agent failed.", "error": str(exc)})
+
+    return JSONResponse(content=result)
+
 
 @app.post("/api/ai-notify-receivers")
 async def ai_notify_receivers(
@@ -3745,67 +1670,32 @@ async def ai_notify_receivers(
     max_notifications: int = 3,
 ):
     user = require_login(request)
-
     if not user:
-        return JSONResponse(status_code=401, content={
-            "success": False,
-            "message": "Please login first.",
-        })
-
+        return JSONResponse(status_code=401, content={"success": False, "message": "Please login first."})
     if not user_has_role(user, "provider"):
-        return JSONResponse(status_code=403, content={
-            "success": False,
-            "message": "Only providers can trigger AI receiver notifications.",
-        })
-
-    try:
-        food_id = int(food_id)
-    except Exception:
-        return JSONResponse(status_code=400, content={
-            "success": False,
-            "message": "Invalid food ID.",
-        })
-
+        return JSONResponse(status_code=403, content={"success": False, "message": "Only providers can trigger AI receiver notifications."})
     if food_id <= 0:
-        return JSONResponse(status_code=400, content={
-            "success": False,
-            "message": "Invalid food ID.",
-        })
+        return JSONResponse(status_code=400, content={"success": False, "message": "Invalid food ID."})
 
     food = database.get_food_by_id(food_id)
     if not food:
-        return JSONResponse(status_code=404, content={
-            "success": False,
-            "message": "Food listing not found.",
-        })
+        return JSONResponse(status_code=404, content={"success": False, "message": "Food listing not found."})
 
     food = dict(food)
-
-    # SECURITY: provider can only notify receivers about their own food.
-    provider_id = food.get("provider_id")
-    if provider_id is None or str(provider_id) != str(user["id"]):
-        return JSONResponse(status_code=403, content={
-            "success": False,
-            "message": "You can only send AI notifications for your own food listings.",
-        })
+    if food.get("provider_id") is None or str(food.get("provider_id")) != str(user["id"]):
+        return JSONResponse(status_code=403, content={"success": False, "message": "You can only send AI notifications for your own food listings."})
 
     try:
-        max_distance = float(max_distance)
+        max_distance = max(0.1, min(float(max_distance), 50))
     except Exception:
         max_distance = 10
-    max_distance = max(0.1, min(max_distance, 50))
-
     try:
-        max_notifications = int(max_notifications)
+        max_notifications = max(1, min(int(max_notifications), 5))
     except Exception:
         max_notifications = 3
-    max_notifications = max(1, min(max_notifications, 5))
 
     if not NOTIFICATION_AGENT_AVAILABLE or run_notification_agent is None:
-        return JSONResponse(status_code=503, content={
-            "success": False,
-            "message": "Notification Agent is not available.",
-        })
+        return JSONResponse(status_code=503, content={"success": False, "message": "Notification Agent is not available."})
 
     try:
         result = run_notification_agent(
@@ -3815,18 +1705,10 @@ async def ai_notify_receivers(
         )
     except Exception as exc:
         print("AI NOTIFICATION AGENT ERROR:", exc)
-        return JSONResponse(status_code=500, content={
-            "success": False,
-            "message": "AI notification agent failed.",
-            "error": str(exc),
-        })
+        return JSONResponse(status_code=500, content={"success": False, "message": "AI notification agent failed.", "error": str(exc)})
 
     return JSONResponse(content=result)
 
-
-# ============================================================
-# PHASE 3.5 - AI EXPIRY / RESCUE AGENT
-# ============================================================
 
 @app.post("/api/ai-expiry-rescue")
 async def ai_expiry_rescue(
@@ -3836,59 +1718,28 @@ async def ai_expiry_rescue(
     notify: bool = True,
 ):
     user = require_login(request)
-
     if not user:
-        return JSONResponse(status_code=401, content={
-            "success": False,
-            "message": "Please login first.",
-        })
-
+        return JSONResponse(status_code=401, content={"success": False, "message": "Please login first."})
     if not user_has_role(user, "provider"):
-        return JSONResponse(status_code=403, content={
-            "success": False,
-            "message": "Only providers can use the Expiry / Rescue Agent.",
-        })
-
-    try:
-        food_id = int(food_id)
-    except Exception:
-        return JSONResponse(status_code=400, content={
-            "success": False,
-            "message": "Invalid food ID.",
-        })
-
+        return JSONResponse(status_code=403, content={"success": False, "message": "Only providers can use the Expiry / Rescue Agent."})
     if food_id <= 0:
-        return JSONResponse(status_code=400, content={
-            "success": False,
-            "message": "Invalid food ID.",
-        })
+        return JSONResponse(status_code=400, content={"success": False, "message": "Invalid food ID."})
 
     food = database.get_food_by_id(food_id)
     if not food:
-        return JSONResponse(status_code=404, content={
-            "success": False,
-            "message": "Food listing not found.",
-        })
+        return JSONResponse(status_code=404, content={"success": False, "message": "Food listing not found."})
 
     food = dict(food)
-    provider_id = food.get("provider_id")
-    if provider_id is None or str(provider_id) != str(user["id"]):
-        return JSONResponse(status_code=403, content={
-            "success": False,
-            "message": "You can only analyze your own food listings.",
-        })
+    if food.get("provider_id") is None or str(food.get("provider_id")) != str(user["id"]):
+        return JSONResponse(status_code=403, content={"success": False, "message": "You can only analyze your own food listings."})
 
     try:
-        max_distance = float(max_distance)
+        max_distance = max(0.1, min(float(max_distance), 50))
     except Exception:
         max_distance = 10
-    max_distance = max(0.1, min(max_distance, 50))
 
     if not EXPIRY_RESCUE_AGENT_AVAILABLE or analyze_food_expiry is None:
-        return JSONResponse(status_code=503, content={
-            "success": False,
-            "message": "Expiry / Rescue Agent is not available.",
-        })
+        return JSONResponse(status_code=503, content={"success": False, "message": "Expiry / Rescue Agent is not available."})
 
     try:
         result = analyze_food_expiry(
@@ -3898,11 +1749,7 @@ async def ai_expiry_rescue(
         )
     except Exception as exc:
         print("AI EXPIRY / RESCUE ERROR:", exc)
-        return JSONResponse(status_code=500, content={
-            "success": False,
-            "message": "Expiry / Rescue Agent failed.",
-            "error": str(exc),
-        })
+        return JSONResponse(status_code=500, content={"success": False, "message": "Expiry / Rescue Agent failed.", "error": str(exc)})
 
     return JSONResponse(content=result)
 
@@ -3914,30 +1761,18 @@ async def ai_expiry_rescue_scan(
     notify: bool = True,
 ):
     user = require_login(request)
-
     if not user:
-        return JSONResponse(status_code=401, content={
-            "success": False,
-            "message": "Please login first.",
-        })
-
+        return JSONResponse(status_code=401, content={"success": False, "message": "Please login first."})
     if not user_has_role(user, "provider"):
-        return JSONResponse(status_code=403, content={
-            "success": False,
-            "message": "Only providers can run the Expiry / Rescue scan.",
-        })
+        return JSONResponse(status_code=403, content={"success": False, "message": "Only providers can run the Expiry / Rescue scan."})
 
     try:
-        max_distance = float(max_distance)
+        max_distance = max(0.1, min(float(max_distance), 50))
     except Exception:
         max_distance = 10
-    max_distance = max(0.1, min(max_distance, 50))
 
     if not EXPIRY_RESCUE_AGENT_AVAILABLE or scan_provider_foods is None:
-        return JSONResponse(status_code=503, content={
-            "success": False,
-            "message": "Expiry / Rescue Agent is not available.",
-        })
+        return JSONResponse(status_code=503, content={"success": False, "message": "Expiry / Rescue Agent is not available."})
 
     try:
         result = scan_provider_foods(
@@ -3947,18 +1782,10 @@ async def ai_expiry_rescue_scan(
         )
     except Exception as exc:
         print("AI EXPIRY / RESCUE SCAN ERROR:", exc)
-        return JSONResponse(status_code=500, content={
-            "success": False,
-            "message": "Expiry / Rescue scan failed.",
-            "error": str(exc),
-        })
+        return JSONResponse(status_code=500, content={"success": False, "message": "Expiry / Rescue scan failed.", "error": str(exc)})
 
     return JSONResponse(content=result)
 
-
-# ============================================================
-# PHASE 3.6 - MULTI-AGENT WORKFLOW
-# ============================================================
 
 @app.post("/api/ai-multi-agent-workflow")
 async def ai_multi_agent_workflow(
@@ -3972,20 +1799,19 @@ async def ai_multi_agent_workflow(
         return JSONResponse(status_code=401, content={"success": False, "message": "Please login first."})
     if not user_has_role(user, "provider"):
         return JSONResponse(status_code=403, content={"success": False, "message": "Only providers can run the multi-agent workflow."})
-    try:
-        food_id = int(food_id)
-    except Exception:
-        return JSONResponse(status_code=400, content={"success": False, "message": "Invalid food ID."})
     if food_id <= 0:
         return JSONResponse(status_code=400, content={"success": False, "message": "Invalid food ID."})
+
     food = database.get_food_by_id(food_id)
     if not food:
         return JSONResponse(status_code=404, content={"success": False, "message": "Food listing not found."})
+
     food = dict(food)
     if food.get("provider_id") is None or str(food.get("provider_id")) != str(user["id"]):
         return JSONResponse(status_code=403, content={"success": False, "message": "You can only run the workflow for your own food listings."})
     if not MULTI_AGENT_WORKFLOW_AVAILABLE or run_multi_agent_workflow is None:
         return JSONResponse(status_code=503, content={"success": False, "message": "Multi-Agent Workflow is not available."})
+
     try:
         max_distance = max(0.1, min(float(max_distance), 50))
     except Exception:
@@ -3994,6 +1820,7 @@ async def ai_multi_agent_workflow(
         max_notifications = max(1, min(int(max_notifications), 5))
     except Exception:
         max_notifications = 3
+
     try:
         result = run_multi_agent_workflow(
             food_id=food_id,
@@ -4004,6 +1831,7 @@ async def ai_multi_agent_workflow(
     except Exception as exc:
         print("AI MULTI-AGENT WORKFLOW ERROR:", exc)
         return JSONResponse(status_code=500, content={"success": False, "message": "Multi-Agent Workflow failed.", "error": str(exc)})
+
     return JSONResponse(content=result)
 
 
@@ -4020,6 +1848,7 @@ async def ai_multi_agent_workflow_scan(
         return JSONResponse(status_code=403, content={"success": False, "message": "Only providers can run the multi-agent workflow."})
     if not MULTI_AGENT_WORKFLOW_AVAILABLE or run_provider_workflow_scan is None:
         return JSONResponse(status_code=503, content={"success": False, "message": "Multi-Agent Workflow is not available."})
+
     try:
         max_distance = max(0.1, min(float(max_distance), 50))
     except Exception:
@@ -4028,6 +1857,7 @@ async def ai_multi_agent_workflow_scan(
         max_notifications = max(1, min(int(max_notifications), 5))
     except Exception:
         max_notifications = 3
+
     try:
         result = run_provider_workflow_scan(
             provider_id=int(user["id"]),
@@ -4037,57 +1867,25 @@ async def ai_multi_agent_workflow_scan(
     except Exception as exc:
         print("AI MULTI-AGENT WORKFLOW SCAN ERROR:", exc)
         return JSONResponse(status_code=500, content={"success": False, "message": "Multi-Agent Workflow scan failed.", "error": str(exc)})
+
     return JSONResponse(content=result)
 
 
-# ============================================================
-# PHASE 3.7 - AGENT DASHBOARD
-# ============================================================
-
 @app.get("/api/agent-dashboard")
 async def api_agent_dashboard(request: Request):
-
     user = require_login(request)
-
     if not user:
-        return JSONResponse(
-            status_code=401,
-            content={
-                "success": False,
-                "message": "Please login first."
-            }
-        )
-
+        return JSONResponse(status_code=401, content={"success": False, "message": "Please login first."})
     if not user_has_role(user, "provider"):
-        return JSONResponse(
-            status_code=403,
-            content={
-                "success": False,
-                "message": "Only providers can view the Agent Dashboard."
-            }
-        )
-
+        return JSONResponse(status_code=403, content={"success": False, "message": "Only providers can view the Agent Dashboard."})
     if not AGENT_DASHBOARD_AVAILABLE or get_agent_dashboard is None:
-        return JSONResponse(
-            status_code=503,
-            content={
-                "success": False,
-                "message": "Agent Dashboard is unavailable."
-            }
-        )
+        return JSONResponse(status_code=503, content={"success": False, "message": "Agent Dashboard is unavailable."})
 
     try:
         result = get_agent_dashboard(int(user["id"]))
     except Exception as exc:
         print("AGENT DASHBOARD ERROR:", exc)
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "message": "Agent Dashboard failed.",
-                "error": str(exc)
-            }
-        )
+        return JSONResponse(status_code=500, content={"success": False, "message": "Agent Dashboard failed.", "error": str(exc)})
 
     if not result.get("success"):
         return JSONResponse(status_code=500, content=result)
@@ -4100,7 +1898,18 @@ async def api_agent_dashboard(request: Request):
 # ============================================================
 
 try:
-    from admin_dashboard import get_admin_dashboard, get_admin_trends, get_admin_location_analytics, get_admin_performance_analytics, get_admin_impact_report, get_admin_date_range_report, get_admin_control_center, get_admin_data_quality, get_admin_user_directory, is_admin_user
+    from admin_dashboard import (
+        get_admin_dashboard,
+        get_admin_trends,
+        get_admin_location_analytics,
+        get_admin_performance_analytics,
+        get_admin_impact_report,
+        get_admin_date_range_report,
+        get_admin_control_center,
+        get_admin_data_quality,
+        get_admin_user_directory,
+        is_admin_user,
+    )
     ADMIN_DASHBOARD_AVAILABLE = True
 except Exception as e:
     print("ADMIN DASHBOARD IMPORT ERROR:", e)
@@ -4119,22 +1928,12 @@ except Exception as e:
 
 def require_admin(request: Request):
     user = require_login(request)
-    if not user:
+    if not user or not ADMIN_DASHBOARD_AVAILABLE or is_admin_user is None:
         return None
-
-    # Phase 4 admin authorization uses the separate admin_users table.
-    # Do NOT require user["role"] == "admin" because the existing
-    # users table intentionally allows only provider/receiver.
-    if not ADMIN_DASHBOARD_AVAILABLE or is_admin_user is None:
-        return None
-
     try:
-        if not is_admin_user(user):
-            return None
+        return user if is_admin_user(user) else None
     except Exception:
         return None
-
-    return user
 
 
 @app.get("/admin", response_class=HTMLResponse)
@@ -4142,10 +1941,8 @@ async def admin_dashboard_page(request: Request):
     user = require_login(request)
     if not user:
         return RedirectResponse(url="/login", status_code=303)
-
     if not ADMIN_DASHBOARD_AVAILABLE or is_admin_user is None:
         return HTMLResponse("<h2>Admin Dashboard unavailable.</h2>", status_code=503)
-
     try:
         if not is_admin_user(user):
             return HTMLResponse("<h2>403 - Admin access required.</h2>", status_code=403)
@@ -4169,27 +1966,16 @@ async def api_admin_dashboard(request: Request):
 
 
 @app.get("/api/admin/trends")
-async def api_admin_trends(
-    request: Request,
-    start_date: str = "",
-    end_date: str = "",
-):
+async def api_admin_trends(request: Request, start_date: str = "", end_date: str = ""):
     user = require_admin(request)
     if not user:
         return JSONResponse({"success": False, "message": "Admin access required."}, status_code=403)
-
     if not ADMIN_DASHBOARD_AVAILABLE or get_admin_trends is None:
         return JSONResponse({"success": False, "message": "Advanced analytics unavailable."}, status_code=503)
-
-    # Keep query parameters bounded and simple.
     if len(start_date) > 10 or len(end_date) > 10:
         return JSONResponse({"success": False, "message": "Invalid date range."}, status_code=400)
-
     try:
-        result = get_admin_trends(
-            start_date=start_date.strip() or None,
-            end_date=end_date.strip() or None,
-        )
+        result = get_admin_trends(start_date=start_date.strip() or None, end_date=end_date.strip() or None)
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
     except ValueError as exc:
         return JSONResponse({"success": False, "message": str(exc)}, status_code=400)
@@ -4207,15 +1993,12 @@ async def api_admin_location_analytics(
     user = require_admin(request)
     if not user:
         return JSONResponse({"success": False, "message": "Admin access required."}, status_code=403)
-
     if not ADMIN_DASHBOARD_AVAILABLE or get_admin_location_analytics is None:
         return JSONResponse({"success": False, "message": "Location analytics unavailable."}, status_code=503)
-
     if len(start_date) > 10 or len(end_date) > 10:
         return JSONResponse({"success": False, "message": "Invalid date range."}, status_code=400)
     if top_n < 3 or top_n > 50:
         return JSONResponse({"success": False, "message": "top_n must be between 3 and 50."}, status_code=400)
-
     try:
         result = get_admin_location_analytics(
             start_date=start_date.strip() or None,
@@ -4227,7 +2010,6 @@ async def api_admin_location_analytics(
         return JSONResponse({"success": False, "message": str(exc)}, status_code=400)
     except Exception as exc:
         return JSONResponse({"success": False, "message": f"Location analytics failed: {exc}"}, status_code=500)
-
 
 
 @app.get("/api/admin/performance")
@@ -4247,12 +2029,16 @@ async def api_admin_performance(
     if top_n < 5 or top_n > 100:
         return JSONResponse({"success": False, "message": "top_n must be between 5 and 100."}, status_code=400)
     try:
-        result = get_admin_performance_analytics(start_date=start_date.strip() or None,end_date=end_date.strip() or None,top_n=top_n)
-        return JSONResponse(result, headers={"Cache-Control":"no-store"})
+        result = get_admin_performance_analytics(
+            start_date=start_date.strip() or None,
+            end_date=end_date.strip() or None,
+            top_n=top_n,
+        )
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
     except ValueError as exc:
-        return JSONResponse({"success":False,"message":str(exc)},status_code=400)
+        return JSONResponse({"success": False, "message": str(exc)}, status_code=400)
     except Exception as exc:
-        return JSONResponse({"success":False,"message":f"Performance analytics failed: {exc}"},status_code=500)
+        return JSONResponse({"success": False, "message": f"Performance analytics failed: {exc}"}, status_code=500)
 
 
 @app.get("/api/admin/report")
@@ -4262,34 +2048,15 @@ async def api_admin_report(
     end_date: str = "",
     top_n: int = 20,
 ):
-    """
-    Phase 4.5: unified read-only impact report.
-    """
     user = require_admin(request)
     if not user:
-        return JSONResponse(
-            {"success": False, "message": "Admin access required."},
-            status_code=403,
-        )
-
+        return JSONResponse({"success": False, "message": "Admin access required."}, status_code=403)
     if not ADMIN_DASHBOARD_AVAILABLE or get_admin_impact_report is None:
-        return JSONResponse(
-            {"success": False, "message": "Impact reporting unavailable."},
-            status_code=503,
-        )
-
+        return JSONResponse({"success": False, "message": "Impact reporting unavailable."}, status_code=503)
     if len(start_date) > 10 or len(end_date) > 10:
-        return JSONResponse(
-            {"success": False, "message": "Invalid date range."},
-            status_code=400,
-        )
-
+        return JSONResponse({"success": False, "message": "Invalid date range."}, status_code=400)
     if top_n < 5 or top_n > 100:
-        return JSONResponse(
-            {"success": False, "message": "top_n must be between 5 and 100."},
-            status_code=400,
-        )
-
+        return JSONResponse({"success": False, "message": "top_n must be between 5 and 100."}, status_code=400)
     try:
         result = get_admin_impact_report(
             start_date=start_date.strip() or None,
@@ -4300,15 +2067,9 @@ async def api_admin_report(
             return JSONResponse(result, status_code=500)
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
     except ValueError as exc:
-        return JSONResponse(
-            {"success": False, "message": str(exc)},
-            status_code=400,
-        )
+        return JSONResponse({"success": False, "message": str(exc)}, status_code=400)
     except Exception as exc:
-        return JSONResponse(
-            {"success": False, "message": f"Impact report failed: {exc}"},
-            status_code=500,
-        )
+        return JSONResponse({"success": False, "message": f"Impact report failed: {exc}"}, status_code=500)
 
 
 def _csv_escape(value):
@@ -4333,7 +2094,6 @@ def _csv_response(filename, headers, rows):
     )
 
 
-
 @app.get("/api/admin/date-range-report")
 async def api_admin_date_range_report(
     request: Request,
@@ -4343,7 +2103,6 @@ async def api_admin_date_range_report(
     compare: bool = True,
     top_n: int = 20,
 ):
-    """Phase 4.6: admin-only date-range report and period comparison."""
     user = require_admin(request)
     if not user:
         return JSONResponse({"success": False, "message": "Admin access required."}, status_code=403)
@@ -4377,7 +2136,6 @@ async def api_admin_export_date_range(
     end_date: str = "",
     preset: str = "",
 ):
-    """Phase 4.6 CSV export for the selected date-range report."""
     user = require_admin(request)
     if not user:
         return JSONResponse({"success": False, "message": "Admin access required."}, status_code=403)
@@ -4407,11 +2165,16 @@ async def api_admin_export_date_range(
             ["Metric", "Current", "Previous", "Change %"],
         ]
         for key, label in [
-            ("food_listings", "Food Listings"), ("food_rescued", "Food Rescued"),
-            ("food_expired", "Food Expired"), ("quantity_posted", "Quantity Posted"),
-            ("quantity_rescued", "Quantity Rescued"), ("requests", "Requests"),
-            ("collected_requests", "Collected Requests"), ("collection_rate", "Collection Rate %"),
-            ("new_users", "New Users"), ("ai_notifications", "AI Notifications"),
+            ("food_listings", "Food Listings"),
+            ("food_rescued", "Food Rescued"),
+            ("food_expired", "Food Expired"),
+            ("quantity_posted", "Quantity Posted"),
+            ("quantity_rescued", "Quantity Rescued"),
+            ("requests", "Requests"),
+            ("collected_requests", "Collected Requests"),
+            ("collection_rate", "Collection Rate %"),
+            ("new_users", "New Users"),
+            ("ai_notifications", "AI Notifications"),
             ("rescue_rate", "Rescue Rate %"),
         ]:
             rows.append([label, s.get(key, 0), p.get(key, 0), report.get("comparison", {}).get(key, {}).get("change_percent", 0)])
@@ -4425,34 +2188,16 @@ async def api_admin_export_date_range(
     except Exception as exc:
         return JSONResponse({"success": False, "message": f"Date-range CSV export failed: {exc}"}, status_code=500)
 
+
 @app.get("/api/admin/export/performance.csv")
-async def api_admin_export_performance(
-    request: Request,
-    start_date: str = "",
-    end_date: str = "",
-):
-    """
-    Phase 4.5 CSV export for provider and receiver performance.
-    """
+async def api_admin_export_performance(request: Request, start_date: str = "", end_date: str = ""):
     user = require_admin(request)
     if not user:
-        return JSONResponse(
-            {"success": False, "message": "Admin access required."},
-            status_code=403,
-        )
-
+        return JSONResponse({"success": False, "message": "Admin access required."}, status_code=403)
     if not ADMIN_DASHBOARD_AVAILABLE or get_admin_performance_analytics is None:
-        return JSONResponse(
-            {"success": False, "message": "Performance analytics unavailable."},
-            status_code=503,
-        )
-
+        return JSONResponse({"success": False, "message": "Performance analytics unavailable."}, status_code=503)
     if len(start_date) > 10 or len(end_date) > 10:
-        return JSONResponse(
-            {"success": False, "message": "Invalid date range."},
-            status_code=400,
-        )
-
+        return JSONResponse({"success": False, "message": "Invalid date range."}, status_code=400)
     try:
         data = get_admin_performance_analytics(
             start_date=start_date.strip() or None,
@@ -4477,7 +2222,6 @@ async def api_admin_export_performance(
                 item.get("request_conversion"),
                 item.get("performance_score"),
             ])
-
         for item in data.get("receivers", []):
             rows.append([
                 "Receiver",
@@ -4506,51 +2250,22 @@ async def api_admin_export_performance(
             "Conversion/Acceptance Rate %",
             "Performance Score",
         ]
-        return _csv_response(
-            "foodloop_provider_receiver_performance.csv",
-            headers,
-            rows,
-        )
+        return _csv_response("foodloop_provider_receiver_performance.csv", headers, rows)
     except Exception as exc:
-        return JSONResponse(
-            {"success": False, "message": f"CSV export failed: {exc}"},
-            status_code=500,
-        )
+        return JSONResponse({"success": False, "message": f"CSV export failed: {exc}"}, status_code=500)
 
 
 @app.get("/api/admin/export/trends.csv")
-async def api_admin_export_trends(
-    request: Request,
-    start_date: str = "",
-    end_date: str = "",
-):
-    """
-    Phase 4.5 CSV export for monthly trend analytics.
-    """
+async def api_admin_export_trends(request: Request, start_date: str = "", end_date: str = ""):
     user = require_admin(request)
     if not user:
-        return JSONResponse(
-            {"success": False, "message": "Admin access required."},
-            status_code=403,
-        )
-
+        return JSONResponse({"success": False, "message": "Admin access required."}, status_code=403)
     if not ADMIN_DASHBOARD_AVAILABLE or get_admin_trends is None:
-        return JSONResponse(
-            {"success": False, "message": "Trend analytics unavailable."},
-            status_code=503,
-        )
-
+        return JSONResponse({"success": False, "message": "Trend analytics unavailable."}, status_code=503)
     if len(start_date) > 10 or len(end_date) > 10:
-        return JSONResponse(
-            {"success": False, "message": "Invalid date range."},
-            status_code=400,
-        )
-
+        return JSONResponse({"success": False, "message": "Invalid date range."}, status_code=400)
     try:
-        data = get_admin_trends(
-            start_date=start_date.strip() or None,
-            end_date=end_date.strip() or None,
-        )
+        data = get_admin_trends(start_date=start_date.strip() or None, end_date=end_date.strip() or None)
         if not data.get("success"):
             return JSONResponse(data, status_code=500)
 
@@ -4573,47 +2288,20 @@ async def api_admin_export_trends(
                 value = values[index] if index < len(values) else 0
                 rows.append([metric, label, value])
 
-        headers = ["Metric", "Period", "Value"]
-        return _csv_response(
-            "foodloop_monthly_trends.csv",
-            headers,
-            rows,
-        )
+        return _csv_response("foodloop_monthly_trends.csv", ["Metric", "Period", "Value"], rows)
     except Exception as exc:
-        return JSONResponse(
-            {"success": False, "message": f"Trend CSV export failed: {exc}"},
-            status_code=500,
-        )
+        return JSONResponse({"success": False, "message": f"Trend CSV export failed: {exc}"}, status_code=500)
 
 
 @app.get("/api/admin/export/summary.csv")
-async def api_admin_export_summary(
-    request: Request,
-    start_date: str = "",
-    end_date: str = "",
-):
-    """
-    Phase 4.5 one-page impact summary CSV.
-    """
+async def api_admin_export_summary(request: Request, start_date: str = "", end_date: str = ""):
     user = require_admin(request)
     if not user:
-        return JSONResponse(
-            {"success": False, "message": "Admin access required."},
-            status_code=403,
-        )
-
+        return JSONResponse({"success": False, "message": "Admin access required."}, status_code=403)
     if not ADMIN_DASHBOARD_AVAILABLE or get_admin_impact_report is None:
-        return JSONResponse(
-            {"success": False, "message": "Impact reporting unavailable."},
-            status_code=503,
-        )
-
+        return JSONResponse({"success": False, "message": "Impact reporting unavailable."}, status_code=503)
     if len(start_date) > 10 or len(end_date) > 10:
-        return JSONResponse(
-            {"success": False, "message": "Invalid date range."},
-            status_code=400,
-        )
-
+        return JSONResponse({"success": False, "message": "Invalid date range."}, status_code=400)
     try:
         report = get_admin_impact_report(
             start_date=start_date.strip() or None,
@@ -4655,16 +2343,9 @@ async def api_admin_export_summary(
             ["Top Receiver", performance.get("top_receiver", "")],
             ["Overall Collection Rate %", performance.get("overall_collection_rate", 0)],
         ]
-        return _csv_response(
-            "foodloop_impact_summary.csv",
-            ["Metric", "Value"],
-            rows,
-        )
+        return _csv_response("foodloop_impact_summary.csv", ["Metric", "Value"], rows)
     except Exception as exc:
-        return JSONResponse(
-            {"success": False, "message": f"Summary CSV export failed: {exc}"},
-            status_code=500,
-        )
+        return JSONResponse({"success": False, "message": f"Summary CSV export failed: {exc}"}, status_code=500)
 
 
 @app.get("/api/admin/impact")
@@ -4672,14 +2353,8 @@ async def api_admin_impact(request: Request):
     return await api_admin_dashboard(request)
 
 
-
-# ============================================================
-# PHASE 4.7 - ADMIN CONTROL CENTER & IMPACT INTELLIGENCE
-# ============================================================
-
 @app.get("/api/admin/control-center")
 async def api_admin_control_center(request: Request):
-    """Admin-only read-only system, data-quality and impact overview."""
     user = require_admin(request)
     if not user:
         return JSONResponse({"success": False, "message": "Admin access required."}, status_code=403)
@@ -4694,7 +2369,6 @@ async def api_admin_control_center(request: Request):
 
 @app.get("/api/admin/data-quality")
 async def api_admin_data_quality(request: Request):
-    """Admin-only read-only data quality audit."""
     user = require_admin(request)
     if not user:
         return JSONResponse({"success": False, "message": "Admin access required."}, status_code=403)
@@ -4714,7 +2388,6 @@ async def api_admin_users(
     role: str = "",
     limit: int = 100,
 ):
-    """Admin-only read-only searchable user directory."""
     user = require_admin(request)
     if not user:
         return JSONResponse({"success": False, "message": "Admin access required."}, status_code=403)
@@ -4736,7 +2409,6 @@ async def api_admin_users(
 
 @app.get("/api/admin/export/impact.csv")
 async def api_admin_export_impact(request: Request):
-    """Phase 4.7 CSV export for the admin impact/control-center summary."""
     user = require_admin(request)
     if not user:
         return JSONResponse({"success": False, "message": "Admin access required."}, status_code=403)
@@ -4783,7 +2455,6 @@ async def api_admin_export_impact(request: Request):
 
 @app.get("/api/admin/export/users.csv")
 async def api_admin_export_users(request: Request):
-    """Phase 4.7 CSV export for the read-only user directory."""
     user = require_admin(request)
     if not user:
         return JSONResponse({"success": False, "message": "Admin access required."}, status_code=403)
@@ -4798,86 +2469,38 @@ async def api_admin_export_users(request: Request):
     except Exception as exc:
         return JSONResponse({"success": False, "message": f"User CSV export failed: {exc}"}, status_code=500)
 
+
 # ============================================================
-# AI AGENT STATUS
+# AI AGENT STATUS & HEALTH CHECK
 # ============================================================
 
 @app.get("/api/ai-agent-status")
-async def ai_agent_status(
-    request: Request
-):
-
+async def ai_agent_status(request: Request):
     user = require_login(request)
-
     if not user:
-
-        return JSONResponse(
-            status_code=401,
-            content={
-                "success": False,
-                "message": "Please login first."
-            }
-        )
-
-
-    gemini_key_exists = bool(
-        os.getenv("GEMINI_API_KEY")
-    )
-
+        return JSONResponse(status_code=401, content={"success": False, "message": "Please login first."})
 
     return {
-
         "success": True,
-
-        "ai_agent_available":
-            AI_AGENT_AVAILABLE,
-
-        "notification_agent_available":
-            NOTIFICATION_AGENT_AVAILABLE,
-
-        "expiry_rescue_agent_available":
-            EXPIRY_RESCUE_AGENT_AVAILABLE,
-
-        "multi_agent_workflow_available":
-            MULTI_AGENT_WORKFLOW_AVAILABLE,
-
-        "gemini_api_key_configured":
-            gemini_key_exists,
-
-        "admin_dashboard_available":
-            ADMIN_DASHBOARD_AVAILABLE
-
+        "ai_agent_available": AI_AGENT_AVAILABLE,
+        "notification_agent_available": NOTIFICATION_AGENT_AVAILABLE,
+        "expiry_rescue_agent_available": EXPIRY_RESCUE_AGENT_AVAILABLE,
+        "multi_agent_workflow_available": MULTI_AGENT_WORKFLOW_AVAILABLE,
+        "gemini_api_key_configured": bool(os.getenv("GEMINI_API_KEY")),
+        "admin_dashboard_available": ADMIN_DASHBOARD_AVAILABLE
     }
 
 
-# ============================================================
-# HEALTH CHECK
-# ============================================================
-
 @app.get("/health")
 async def health():
-
     return {
-
         "status": "ok",
-
         "application": "FoodLoop AI",
-
-        "ai_agent":
-            AI_AGENT_AVAILABLE,
-
-        "notification_agent":
-            NOTIFICATION_AGENT_AVAILABLE,
-
-        "expiry_rescue_agent":
-            EXPIRY_RESCUE_AGENT_AVAILABLE,
-
-        "multi_agent_workflow":
-            MULTI_AGENT_WORKFLOW_AVAILABLE,
-
-        "admin_dashboard":
-            ADMIN_DASHBOARD_AVAILABLE
-
+        "ai_agent": AI_AGENT_AVAILABLE,
+        "notification_agent": NOTIFICATION_AGENT_AVAILABLE,
+        "expiry_rescue_agent": EXPIRY_RESCUE_AGENT_AVAILABLE,
+        "multi_agent_workflow": MULTI_AGENT_WORKFLOW_AVAILABLE,
+        "admin_dashboard": ADMIN_DASHBOARD_AVAILABLE
     }
 
 
@@ -4887,37 +2510,16 @@ async def health():
 
 @app.on_event("startup")
 async def startup_event():
-
     print("")
     print("==============================================")
     print("          FOODLOOP AI STARTED")
     print("==============================================")
-    print(
-        "AI Agent Available:",
-        AI_AGENT_AVAILABLE
-    )
-    print(
-        "Notification Agent Available:",
-        NOTIFICATION_AGENT_AVAILABLE
-    )
-    print(
-        "Expiry / Rescue Agent Available:",
-        EXPIRY_RESCUE_AGENT_AVAILABLE
-    )
-    print(
-        "Multi-Agent Workflow Available:",
-        MULTI_AGENT_WORKFLOW_AVAILABLE
-    )
-    print(
-        "Agent Dashboard Available:",
-        AGENT_DASHBOARD_AVAILABLE
-    )
-    print(
-        "Gemini API Key:",
-        bool(
-            os.getenv("GEMINI_API_KEY")
-        )
-    )
+    print("AI Agent Available:", AI_AGENT_AVAILABLE)
+    print("Notification Agent Available:", NOTIFICATION_AGENT_AVAILABLE)
+    print("Expiry / Rescue Agent Available:", EXPIRY_RESCUE_AGENT_AVAILABLE)
+    print("Multi-Agent Workflow Available:", MULTI_AGENT_WORKFLOW_AVAILABLE)
+    print("Agent Dashboard Available:", AGENT_DASHBOARD_AVAILABLE)
+    print("Gemini API Key:", bool(os.getenv("GEMINI_API_KEY")))
     print("==============================================")
     print("")
 
@@ -4927,12 +2529,5 @@ async def startup_event():
 # ============================================================
 
 if __name__ == "__main__":
-
     import uvicorn
-
-    uvicorn.run(
-        "main:app",
-        host="127.0.0.1",
-        port=8000,
-        reload=True
-    )
+    uvicorn.run("main:app", host="127.0.0.1", port=8000, reload=True)

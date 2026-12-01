@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Verify Email OTP — Annasetu AI</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+
+    body {
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: linear-gradient(135deg, #ecfdf5 0%, #f0fdf4 50%, #f8fafc 100%);
+      padding: 20px;
+      color: #0f172a;
+    }
+
+    .card {
+      width: 100%;
+      max-width: 440px;
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      border-radius: 16px;
+      padding: 32px 28px;
+      box-shadow: 0 12px 32px rgba(15, 23, 42, 0.06);
+    }
+
+    .brand {
+      display: inline-block;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: #047857;
+      background: #ecfdf5;
+      padding: 6px 10px;
+      border-radius: 999px;
+      margin-bottom: 14px;
+    }
+
+    h1 {
+      font-size: 24px;
+      font-weight: 700;
+      color: #064e3b;
+      margin-bottom: 8px;
+    }
+
+    .subtitle {
+      font-size: 14px;
+      line-height: 1.55;
+      color: #475569;
+      margin-bottom: 22px;
+    }
+
+    .email-pill {
+      font-weight: 600;
+      color: #0f172a;
+      background: #f1f5f9;
+      padding: 2px 8px;
+      border-radius: 6px;
+      word-break: break-all;
+    }
+
+    .alert {
+      border-radius: 10px;
+      padding: 12px 14px;
+      font-size: 13.5px;
+      line-height: 1.45;
+      margin-bottom: 18px;
+    }
+
+    .alert-error {
+      background: #fef2f2;
+      border: 1px solid #fecaca;
+      color: #b91c1c;
+    }
+
+    .alert-success {
+      background: #ecfdf5;
+      border: 1px solid #a7f3d0;
+      color: #047857;
+    }
+
+    label {
+      display: block;
+      font-size: 13px;
+      font-weight: 600;
+      color: #334155;
+      margin-bottom: 8px;
+    }
+
+    .otp-input {
+      width: 100%;
+      height: 54px;
+      font-size: 26px;
+      font-weight: 700;
+      letter-spacing: 10px;
+      text-align: center;
+      color: #064e3b;
+      background: #f8fafc;
+      border: 1.5px solid #cbd5e1;
+      border-radius: 12px;
+      outline: none;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+    }
+
+    .otp-input:focus {
+      background: #ffffff;
+      border-color: #059669;
+      box-shadow: 0 0 0 4px rgba(16, 185, 129, 0.15);
+    }
+
+    .btn-primary {
+      width: 100%;
+      margin-top: 18px;
+      height: 46px;
+      border: none;
+      border-radius: 10px;
+      background: #059669;
+      color: #ffffff;
+      font-size: 15px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s ease;
+    }
+
+    .btn-primary:hover {
+      background: #047857;
+    }
+
+    .actions {
+      margin-top: 20px;
+      padding-top: 18px;
+      border-top: 1px solid #f1f5f9;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      align-items: center;
+      font-size: 13.5px;
+      color: #64748b;
+    }
+
+    .resend-form {
+      display: inline;
+    }
+
+    .btn-link {
+      background: none;
+      border: none;
+      padding: 0;
+      color: #059669;
+      font-weight: 600;
+      font-size: 13.5px;
+      cursor: pointer;
+      text-decoration: underline;
+    }
+
+    .btn-link:hover {
+      color: #047857;
+    }
+
+    .back-link {
+      color: #475569;
+      text-decoration: none;
+      font-weight: 500;
+    }
+
+    .back-link:hover {
+      color: #0f172a;
+      text-decoration: underline;
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <span class="brand">Annasetu AI</span>
+    <h1>Verify your email</h1>
+    <p class="subtitle">
+      We sent a 6-digit verification code to
+      <span class="email-pill">{{ pending_email or "your email address" }}</span>.
+      Enter it below to activate your account (valid for 10 minutes).
+    </p>
+
+    {% if error %}
+    <div class="alert alert-error" role="alert">{{ error }}</div>
+    {% endif %}
+
+    {% if message %}
+    <div class="alert alert-success" role="status">{{ message }}</div>
+    {% endif %}
+
+    <form action="/verify-otp" method="post" autocomplete="off">
+      <label for="otp">6-Digit OTP Code</label>
+      <input
+        id="otp"
+        name="otp"
+        type="text"
+        inputmode="numeric"
+        pattern="[0-9]{6}"
+        maxlength="6"
+        placeholder="000000"
+        required
+        autofocus
+        class="otp-input"
+      />
+      <button type="submit" class="btn-primary">Verify &amp; Create Account</button>
+    </form>
+
+    <div class="actions">
+      <div>
+        Didn’t get the code?
+        <form action="/resend-otp" method="post" class="resend-form">
+          <button type="submit" class="btn-link">Resend OTP</button>
+        </form>
+      </div>
+      <a href="/register" class="back-link">Change email or register again</a>
+    </div>
+  </main>
+
+  <script>
+    const otpInput = document.getElementById("otp");
+    if (otpInput) {
+      otpInput.addEventListener("input", () => {
+        otpInput.value = otpInput.value.replace(/\D/g, "").slice(0, 6);
+      });
+    }
+  </script>
+</body>
+</html>

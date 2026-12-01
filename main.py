@@ -9,6 +9,9 @@ import re
 import math
 import time
 import threading
+import json
+import urllib.request
+import urllib.error
 from urllib.parse import urlparse
 from pathlib import Path
 
@@ -196,6 +199,8 @@ RATE_LIMIT_WINDOW = 60
 RATE_LIMIT_RULES = {
     "/login": (10, 60),
     "/register": (10, 60),
+    "/verify-otp": (15, 60),
+    "/resend-otp": (6, 60),
     "/post-food": (20, 60),
     "/api/request-food": (20, 60),
     "/request-food": (20, 60),
@@ -329,6 +334,8 @@ async def security_step_2_6_middleware(request: Request, call_next):
         "no-store" if request.url.path in {
             "/login",
             "/register",
+            "/verify-otp",
+            "/resend-otp",
             "/logout",
             "/api/me"
         } else response.headers.get("Cache-Control", "no-cache")
@@ -389,10 +396,12 @@ def render_page(
 
 
 # ============================================================
-# PASSWORD HASHING - SECURITY STEP 2.5
+# PASSWORD & OTP HASHING - SECURITY STEP 2.5
 # ============================================================
 
 PASSWORD_ITERATIONS = 310000
+OTP_EXPIRY_SECONDS = 600  # 10 minutes
+OTP_MAX_ATTEMPTS = 5
 
 
 def hash_password(password: str) -> str:
@@ -441,6 +450,68 @@ def password_needs_rehash(stored_password: str) -> bool:
         return int(parts[1]) < PASSWORD_ITERATIONS
     except Exception:
         return True
+
+
+def generate_otp_code() -> str:
+    return f"{secrets.randbelow(1000000):06d}"
+
+
+def hash_otp_code(otp_code: str, salt: str) -> str:
+    return hashlib.sha256(f"{salt}:{otp_code}".encode("utf-8")).hexdigest()
+
+
+def send_resend_otp_email(to_email: str, user_name: str, otp_code: str) -> tuple[bool, str]:
+    api_key = os.getenv("RESEND_API_KEY", "").strip()
+    sender_email = os.getenv("RESEND_SENDER_EMAIL", "Annasetu AI <noreply@annasetuai.co.in>").strip()
+
+    if not api_key:
+        return False, "Email verification service is not configured (missing RESEND_API_KEY)."
+
+    payload = {
+        "from": sender_email,
+        "to": [to_email],
+        "subject": "Your Annasetu AI Verification Code",
+        "html": f"""
+        <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px;">
+            <h2 style="color: #064e3b; margin-top: 0;">Annasetu AI Email Verification</h2>
+            <p style="color: #334155; font-size: 15px;">Hi {user_name},</p>
+            <p style="color: #334155; font-size: 15px;">Use the 6-digit one-time password (OTP) below to complete your registration:</p>
+            <div style="font-size: 32px; font-weight: 700; letter-spacing: 8px; text-align: center; background: #ecfdf5; color: #047857; padding: 16px; border-radius: 10px; margin: 20px 0;">
+                {otp_code}
+            </div>
+            <p style="color: #64748b; font-size: 13px;">This code expires in 10 minutes. If you did not request this sign-up, you can safely ignore this email.</p>
+        </div>
+        """,
+        "text": f"Hi {user_name},\n\nYour Annasetu AI verification code is: {otp_code}\n\nThis code expires in 10 minutes."
+    }
+
+    req = urllib.request.Request(
+        "https://api.resend.com/emails",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "AnnasetuAI/1.0"
+        },
+        method="POST"
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            if 200 <= resp.status < 300:
+                return True, ""
+            return False, f"Unexpected email provider response ({resp.status})."
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", errors="replace")
+        except Exception:
+            detail = str(exc)
+        print("RESEND HTTP ERROR:", exc.code, detail)
+        return False, "Unable to send verification email. Please check the email address and try again."
+    except Exception as exc:
+        print("RESEND SEND ERROR:", exc)
+        return False, "Unable to send verification email right now. Please try again in a moment."
 
 
 # ============================================================
@@ -563,7 +634,7 @@ async def home(request: Request):
 
 
 # ============================================================
-# REGISTER PAGE & USER
+# REGISTER PAGE, USER & EMAIL OTP VERIFICATION
 # ============================================================
 
 @app.get("/register", response_class=HTMLResponse)
@@ -618,7 +689,121 @@ async def register_user(
     if existing_user:
         return _fail("An account with this email already exists.", 400)
 
-    password_hash = hash_password(password)
+    otp_code = generate_otp_code()
+    otp_salt = secrets.token_hex(8)
+    sent, send_error = send_resend_otp_email(clean_email, clean_name, otp_code)
+    if not sent:
+        return _fail(send_error, 502)
+
+    request.session["pending_registration"] = {
+        "name": clean_name,
+        "email": clean_email,
+        "password_hash": hash_password(password),
+        "role": clean_role,
+        "otp_salt": otp_salt,
+        "otp_hash": hash_otp_code(otp_code, otp_salt),
+        "expires_at": int(time.time()) + OTP_EXPIRY_SECONDS,
+        "attempts": 0,
+    }
+
+    return RedirectResponse("/verify-otp", status_code=303)
+
+
+@app.get("/verify-otp", response_class=HTMLResponse)
+async def verify_otp_page(request: Request):
+    pending = request.session.get("pending_registration")
+    if not pending:
+        return RedirectResponse("/register", status_code=303)
+
+    return render_page(
+        request,
+        ["verify_otp.html"],
+        {
+            "pending_email": pending.get("email", ""),
+            "error": None,
+            "message": None,
+        }
+    )
+
+
+@app.post("/verify-otp", response_class=HTMLResponse)
+async def verify_otp_submit(
+    request: Request,
+    otp: str = Form(...)
+):
+    pending = request.session.get("pending_registration")
+    if not pending:
+        return RedirectResponse("/register", status_code=303)
+
+    pending_email = pending.get("email", "")
+    now = int(time.time())
+
+    if now > int(pending.get("expires_at", 0)):
+        request.session.pop("pending_registration", None)
+        return render_page(
+            request,
+            ["register.html", "registration.html"],
+            {
+                "error": "Your OTP has expired. Please register again to get a new code.",
+                "form_data": {
+                    "name": pending.get("name", ""),
+                    "email": pending_email,
+                    "role": pending.get("role", ""),
+                },
+            },
+            status_code=400
+        )
+
+    attempts = int(pending.get("attempts", 0))
+    if attempts >= OTP_MAX_ATTEMPTS:
+        request.session.pop("pending_registration", None)
+        return render_page(
+            request,
+            ["register.html", "registration.html"],
+            {
+                "error": "Too many incorrect OTP attempts. Please register again.",
+                "form_data": {
+                    "name": pending.get("name", ""),
+                    "email": pending_email,
+                    "role": pending.get("role", ""),
+                },
+            },
+            status_code=400
+        )
+
+    clean_otp = re.sub(r"\D", "", str(otp or "")).strip()
+    expected_hash = hash_otp_code(clean_otp, pending.get("otp_salt", ""))
+    if len(clean_otp) != 6 or not secrets.compare_digest(expected_hash, pending.get("otp_hash", "")):
+        pending["attempts"] = attempts + 1
+        request.session["pending_registration"] = pending
+        remaining = OTP_MAX_ATTEMPTS - pending["attempts"]
+        return render_page(
+            request,
+            ["verify_otp.html"],
+            {
+                "pending_email": pending_email,
+                "error": f"Invalid OTP code. {remaining} attempt(s) remaining.",
+                "message": None,
+            },
+            status_code=400
+        )
+
+    clean_name = pending["name"]
+    clean_email = pending["email"]
+    password_hash = pending["password_hash"]
+    clean_role = pending["role"]
+
+    if database.get_user_by_email(clean_email):
+        request.session.pop("pending_registration", None)
+        return render_page(
+            request,
+            ["register.html", "registration.html"],
+            {
+                "error": "An account with this email already exists.",
+                "form_data": {"name": clean_name, "email": clean_email, "role": clean_role},
+            },
+            status_code=400
+        )
 
     try:
         database.create_user(clean_name, clean_email, password_hash, clean_role)
@@ -632,12 +817,73 @@ async def register_user(
             )
         except Exception as e:
             print("CREATE USER ERROR:", e)
-            return _fail("Unable to create account.", 500)
+            return render_page(
+                request,
+                ["verify_otp.html"],
+                {
+                    "pending_email": pending_email,
+                    "error": "Unable to create account right now. Please try again.",
+                    "message": None,
+                },
+                status_code=500
+            )
     except Exception as e:
         print("CREATE USER ERROR:", e)
-        return _fail("Unable to create account.", 500)
+        return render_page(
+            request,
+            ["verify_otp.html"],
+            {
+                "pending_email": pending_email,
+                "error": "Unable to create account right now. Please try again.",
+                "message": None,
+            },
+            status_code=500
+        )
 
+    request.session.pop("pending_registration", None)
     return RedirectResponse("/login", status_code=303)
+
+
+@app.post("/resend-otp", response_class=HTMLResponse)
+async def resend_otp_submit(request: Request):
+    pending = request.session.get("pending_registration")
+    if not pending:
+        return RedirectResponse("/register", status_code=303)
+
+    otp_code = generate_otp_code()
+    otp_salt = secrets.token_hex(8)
+    sent, send_error = send_resend_otp_email(
+        pending["email"],
+        pending["name"],
+        otp_code
+    )
+    if not sent:
+        return render_page(
+            request,
+            ["verify_otp.html"],
+            {
+                "pending_email": pending.get("email", ""),
+                "error": send_error,
+                "message": None,
+            },
+            status_code=502
+        )
+
+    pending["otp_salt"] = otp_salt
+    pending["otp_hash"] = hash_otp_code(otp_code, otp_salt)
+    pending["expires_at"] = int(time.time()) + OTP_EXPIRY_SECONDS
+    pending["attempts"] = 0
+    request.session["pending_registration"] = pending
+
+    return render_page(
+        request,
+        ["verify_otp.html"],
+        {
+            "pending_email": pending.get("email", ""),
+            "error": None,
+            "message": "A fresh 6-digit OTP has been sent to your email.",
+        }
+    )
 
 
 # ============================================================

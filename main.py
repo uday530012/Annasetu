@@ -4,6 +4,8 @@
 
 import os
 import html
+import hmac
+import base64
 import hashlib
 import secrets
 import re
@@ -14,6 +16,7 @@ import json
 import urllib.request
 import urllib.error
 import urllib.parse
+from datetime import datetime
 from urllib.parse import urlparse
 from pathlib import Path
 
@@ -140,6 +143,8 @@ app = FastAPI(
     version="1.0.0"
 )
 
+PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://annasetuai.co.in").strip().rstrip("/")
+
 
 # ============================================================
 # DIRECTORIES & STATIC FILES
@@ -148,9 +153,11 @@ app = FastAPI(
 BASE_DIR = Path(__file__).resolve().parent
 TEMPLATES_DIR = BASE_DIR / "templates"
 STATIC_DIR = BASE_DIR / "static"
+UPLOADS_DIR = STATIC_DIR / "uploads"
 
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
 TEMPLATES_DIR.mkdir(parents=True, exist_ok=True)
+UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
@@ -349,19 +356,91 @@ async def security_step_2_6_middleware(request: Request, call_next):
 
 
 # ============================================================
-# DATABASE INITIALIZATION
+# DATABASE INITIALIZATION & AUXILIARY TABLES (PHOTOS + GMAIL ORDERS)
 # ============================================================
+
+def _ensure_auxiliary_tables():
+    conn = database.get_connection()
+    try:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS food_photos (
+                food_id INTEGER PRIMARY KEY,
+                photo_url TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS gmail_order_acceptances (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                food_id INTEGER NOT NULL,
+                provider_id INTEGER,
+                receiver_id INTEGER,
+                receiver_name TEXT NOT NULL,
+                receiver_email TEXT NOT NULL,
+                receiver_contact TEXT DEFAULT '',
+                food_name TEXT DEFAULT '',
+                accepted_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.commit()
+    except Exception as exc:
+        print("AUXILIARY TABLE INIT ERROR:", exc)
+    finally:
+        conn.close()
+
 
 try:
     database.create_tables()
+    _ensure_auxiliary_tables()
 except Exception as e:
     print("DATABASE INITIALIZATION ERROR:", e)
 
 
+def _save_food_photo_record(food_id: int, photo_url: str):
+    if not food_id or not photo_url:
+        return
+    _ensure_auxiliary_tables()
+    conn = database.get_connection()
+    try:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO food_photos (food_id, photo_url, created_at)
+            VALUES (?, ?, ?)
+            """,
+            (int(food_id), photo_url, datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        )
+        conn.commit()
+    except Exception as exc:
+        print("SAVE FOOD PHOTO RECORD ERROR:", exc)
+    finally:
+        conn.close()
+
+
+def _get_food_photo_url(food_id: int) -> str:
+    if not food_id:
+        return ""
+    _ensure_auxiliary_tables()
+    conn = database.get_connection()
+    try:
+        row = conn.execute(
+            "SELECT photo_url FROM food_photos WHERE food_id=? LIMIT 1",
+            (int(food_id),)
+        ).fetchone()
+        return str(row["photo_url"]) if row and row["photo_url"] else ""
+    except Exception:
+        return ""
+    finally:
+        conn.close()
+
+
 # ============================================================
 # UI ENHANCEMENTS INJECTED INTO HTML PAGES
-# (Navbar Mobile Alignment, Show Password, Strict Client Validation,
-#  Dual-Role Login Buttons, & 50 km Live Nearby Care Map)
+# (Navbar Alignment, Show Password, Strict Validation, Dual Login,
+#  50 km Live Care Map, Food Photo Camera Uploader, & Gmail Accepted Orders)
 # ============================================================
 
 UI_ENHANCEMENTS_SNIPPET = r"""
@@ -528,7 +607,108 @@ UI_ENHANCEMENTS_SNIPPET = r"""
     }
   }
 
-  /* 5. Nearby NGOs, Anganwadi, Orphanages & Old Age Homes Live Map Panel */
+  /* 5. Food Photo Uploader Box */
+  .annasetu-photo-box {
+    border: 1.5px dashed #10b981;
+    background: #f0fdf4;
+    border-radius: 12px;
+    padding: 12px 14px;
+    margin: 12px 0;
+  }
+  .annasetu-photo-box label {
+    display: block;
+    font-weight: 700;
+    color: #065f46;
+    font-size: 13.5px;
+    margin-bottom: 6px;
+  }
+  .annasetu-photo-btns {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+  }
+  .annasetu-photo-btn {
+    background: #059669;
+    color: #ffffff;
+    border: none;
+    border-radius: 8px;
+    padding: 8px 13px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .annasetu-photo-btn.secondary {
+    background: #ffffff;
+    color: #065f46;
+    border: 1px solid #6ee7b7;
+  }
+  #annasetu-photo-preview-wrap {
+    display: none;
+    margin-top: 10px;
+    position: relative;
+  }
+  #annasetu-photo-preview {
+    width: 100%;
+    max-height: 220px;
+    object-fit: cover;
+    border-radius: 10px;
+    border: 1px solid #a7f3d0;
+    display: block;
+  }
+  #annasetu-photo-status {
+    font-size: 12px;
+    color: #047857;
+    margin-top: 6px;
+    font-weight: 500;
+  }
+
+  /* 6. Provider Dashboard - Gmail Accepted Orders Card */
+  #annasetu-gmail-orders-card {
+    max-width: 1100px;
+    margin: 14px auto;
+    padding: 0 14px;
+  }
+  .annasetu-gmail-orders-inner {
+    background: #ffffff;
+    border: 1px solid #a7f3d0;
+    border-left: 5px solid #059669;
+    border-radius: 14px;
+    padding: 16px 18px;
+    box-shadow: 0 6px 18px rgba(6, 95, 70, 0.08);
+  }
+  .annasetu-gmail-orders-inner h3 {
+    margin: 0 0 6px 0;
+    font-size: 16px;
+    color: #065f46;
+  }
+  .annasetu-gmail-order-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(270px, 1fr));
+    gap: 10px;
+    margin-top: 10px;
+  }
+  .annasetu-gmail-order-item {
+    background: #f0fdf4;
+    border: 1px solid #bbf7d0;
+    border-radius: 10px;
+    padding: 11px 13px;
+    font-size: 13px;
+    color: #0f172a;
+    line-height: 1.45;
+  }
+  .annasetu-gmail-badge {
+    display: inline-block;
+    background: #059669;
+    color: #ffffff;
+    font-size: 11px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 999px;
+    margin-bottom: 5px;
+  }
+
+  /* 7. Nearby NGOs, Anganwadi, Orphanages & Old Age Homes Live Map Panel */
   #annasetu-care-launcher {
     max-width: 1100px;
     margin: 14px auto;
@@ -794,6 +974,14 @@ UI_ENHANCEMENTS_SNIPPET = r"""
     return true;
   }
 
+  function escapeHtml(str) {
+    return String(str || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
   function haversineKm(lat1, lon1, lat2, lon2) {
     const R = 6371;
     const dLat = ((lat2 - lat1) * Math.PI) / 180;
@@ -968,6 +1156,192 @@ UI_ENHANCEMENTS_SNIPPET = r"""
     submitBtn.replaceWith(btnGroup);
   }
 
+  function compressImageToJpegDataUrl(file, callback) {
+    const reader = new FileReader();
+    reader.onload = function (ev) {
+      const img = new Image();
+      img.onload = function () {
+        const maxDim = 800;
+        let w = img.width;
+        let h = img.height;
+        if (w > maxDim || h > maxDim) {
+          if (w >= h) {
+            h = Math.round((h * maxDim) / w);
+            w = maxDim;
+          } else {
+            w = Math.round((w * maxDim) / h);
+            h = maxDim;
+          }
+        }
+        const canvas = document.createElement("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(img, 0, 0, w, h);
+        const dataUrl = canvas.toDataURL("image/jpeg", 0.8);
+        callback(dataUrl);
+      };
+      img.src = ev.target.result;
+    };
+    reader.readAsDataURL(file);
+  }
+
+  function initFoodPhotoUploader() {
+    const foodNameInput = document.querySelector('input[name="food_name"]');
+    if (!foodNameInput || !foodNameInput.form) return;
+    const form = foodNameInput.form;
+    if (form.dataset.photoEnhanced === "1") return;
+    form.dataset.photoEnhanced = "1";
+
+    const hiddenBase64 = document.createElement("input");
+    hiddenBase64.type = "hidden";
+    hiddenBase64.name = "food_photo_base64";
+    hiddenBase64.id = "annasetu-food-photo-base64";
+    form.appendChild(hiddenBase64);
+
+    const cameraInput = document.createElement("input");
+    cameraInput.type = "file";
+    cameraInput.accept = "image/*";
+    cameraInput.setAttribute("capture", "environment");
+    cameraInput.style.display = "none";
+
+    const galleryInput = document.createElement("input");
+    galleryInput.type = "file";
+    galleryInput.accept = "image/*";
+    galleryInput.style.display = "none";
+
+    const box = document.createElement("div");
+    box.className = "annasetu-photo-box";
+    box.innerHTML = `
+      <label>Food Picture (Sent to Receivers in Gmail)</label>
+      <div class="annasetu-photo-btns">
+        <button type="button" id="annasetu-take-photo-btn" class="annasetu-photo-btn">Take Picture</button>
+        <button type="button" id="annasetu-choose-photo-btn" class="annasetu-photo-btn secondary">Upload Photo</button>
+        <button type="button" id="annasetu-clear-photo-btn" class="annasetu-photo-btn secondary" style="display:none;">Remove</button>
+      </div>
+      <div id="annasetu-photo-preview-wrap">
+        <img id="annasetu-photo-preview" alt="Food preview" />
+        <div id="annasetu-photo-status"></div>
+      </div>
+    `;
+    box.appendChild(cameraInput);
+    box.appendChild(galleryInput);
+
+    const submitBtn = form.querySelector('button[type="submit"], input[type="submit"]');
+    if (submitBtn && submitBtn.parentNode) {
+      submitBtn.parentNode.insertBefore(box, submitBtn);
+    } else {
+      form.appendChild(box);
+    }
+
+    const takeBtn = document.getElementById("annasetu-take-photo-btn");
+    const chooseBtn = document.getElementById("annasetu-choose-photo-btn");
+    const clearBtn = document.getElementById("annasetu-clear-photo-btn");
+    const previewWrap = document.getElementById("annasetu-photo-preview-wrap");
+    const previewImg = document.getElementById("annasetu-photo-preview");
+    const statusText = document.getElementById("annasetu-photo-status");
+
+    function handleSelectedFile(file) {
+      if (!file) return;
+      statusText.textContent = "Preparing photo...";
+      previewWrap.style.display = "block";
+      compressImageToJpegDataUrl(file, function (dataUrl) {
+        hiddenBase64.value = dataUrl;
+        window.__annasetuFoodPhotoBase64 = dataUrl;
+        previewImg.src = dataUrl;
+        clearBtn.style.display = "inline-block";
+        statusText.textContent = "Photo attached! Receivers will see this picture in Gmail.";
+      });
+    }
+
+    takeBtn.addEventListener("click", function () { cameraInput.click(); });
+    chooseBtn.addEventListener("click", function () { galleryInput.click(); });
+    cameraInput.addEventListener("change", function () {
+      if (cameraInput.files && cameraInput.files[0]) handleSelectedFile(cameraInput.files[0]);
+    });
+    galleryInput.addEventListener("change", function () {
+      if (galleryInput.files && galleryInput.files[0]) handleSelectedFile(galleryInput.files[0]);
+    });
+    clearBtn.addEventListener("click", function () {
+      hiddenBase64.value = "";
+      window.__annasetuFoodPhotoBase64 = "";
+      cameraInput.value = "";
+      galleryInput.value = "";
+      previewImg.src = "";
+      previewWrap.style.display = "none";
+      clearBtn.style.display = "none";
+    });
+
+    // Ensure JSON fetch requests to /post-food also carry food_photo_base64
+    if (!window.__annasetuFetchPatched) {
+      window.__annasetuFetchPatched = true;
+      const origFetch = window.fetch;
+      window.fetch = function (input, init) {
+        try {
+          const url = typeof input === "string" ? input : (input && input.url) || "";
+          if (url.includes("/post-food") && init && typeof init.body === "string" && window.__annasetuFoodPhotoBase64) {
+            const parsed = JSON.parse(init.body);
+            if (!parsed.food_photo_base64) {
+              parsed.food_photo_base64 = window.__annasetuFoodPhotoBase64;
+              init = Object.assign({}, init, { body: JSON.stringify(parsed) });
+            }
+          }
+        } catch (e) {}
+        return origFetch.apply(this, arguments);
+      };
+    }
+  }
+
+  function initProviderGmailOrdersPanel() {
+    const path = window.location.pathname;
+    if (!path.includes("provider")) return;
+    if (document.getElementById("annasetu-gmail-orders-card")) return;
+
+    fetch("/api/provider/gmail-accepted-orders")
+      .then(function (r) { return r.json(); })
+      .then(function (data) {
+        if (!data || !data.success || !data.orders || !data.orders.length) return;
+
+        const container = document.createElement("section");
+        container.id = "annasetu-gmail-orders-card";
+        const cardsHtml = data.orders.map(function (o) {
+          const photoHtml = o.photo_url
+            ? '<img src="' + escapeHtml(o.photo_url) + '" alt="Food" style="width:100%;height:120px;object-fit:cover;border-radius:8px;margin-bottom:8px;" />'
+            : "";
+          return `
+            <div class="annasetu-gmail-order-item">
+              ${photoHtml}
+              <span class="annasetu-gmail-badge">Accepted via Gmail</span>
+              <div><strong>Food:</strong> ${escapeHtml(o.food_name)}</div>
+              <div><strong>Accepted By:</strong> ${escapeHtml(o.receiver_name)}</div>
+              <div><strong>Receiver Gmail:</strong> <a href="mailto:${escapeHtml(o.receiver_email)}">${escapeHtml(o.receiver_email)}</a></div>
+              ${o.receiver_contact ? `<div><strong>Contact:</strong> <a href="tel:${escapeHtml(o.receiver_contact)}">${escapeHtml(o.receiver_contact)}</a></div>` : ""}
+              <div style="font-size:11.5px;color:#475569;margin-top:4px;">Accepted at: ${escapeHtml(o.accepted_at)}</div>
+            </div>
+          `;
+        }).join("");
+
+        container.innerHTML = `
+          <div class="annasetu-gmail-orders-inner">
+            <h3>Orders Accepted via Gmail (${data.orders.length})</h3>
+            <p style="margin:0;font-size:13px;color:#475569;">Receivers who clicked <strong>Accept Order</strong> directly from their Gmail notification:</p>
+            <div class="annasetu-gmail-order-list">${cardsHtml}</div>
+          </div>
+        `;
+
+        const careLauncher = document.getElementById("annasetu-care-launcher");
+        const nav = document.querySelector("nav, .navbar, header");
+        if (careLauncher && careLauncher.parentNode) {
+          careLauncher.insertAdjacentElement("afterend", container);
+        } else if (nav && nav.parentNode) {
+          nav.insertAdjacentElement("afterend", container);
+        } else {
+          document.body.insertAdjacentElement("afterbegin", container);
+        }
+      })
+      .catch(function () {});
+  }
+
   function loadLeafletAssets(callback) {
     if (window.L) {
       callback();
@@ -1088,14 +1462,6 @@ UI_ENHANCEMENTS_SNIPPET = r"""
       if (cat === "Orphanage") return "#7c3aed";
       if (cat === "Old Age Home") return "#db2777";
       return "#059669";
-    }
-
-    function escapeHtml(str) {
-      return String(str || "")
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;");
     }
 
     function updateGoogleMapsShortcuts(lat, lon) {
@@ -1460,7 +1826,9 @@ UI_ENHANCEMENTS_SNIPPET = r"""
     initShowPassword();
     initStrictValidation();
     initDualRoleLogin();
+    initFoodPhotoUploader();
     initNearbyCareMap();
+    initProviderGmailOrdersPanel();
   }
 
   if (document.readyState === "loading") {
@@ -1525,12 +1893,13 @@ def render_page(
 
 
 # ============================================================
-# PASSWORD, OTP & RECEIVER EMAIL ALERTS - SECURITY STEP 2.5
+# PASSWORD, OTP, SIGNED ORDER TOKENS & RECEIVER EMAIL ALERTS
 # ============================================================
 
 PASSWORD_ITERATIONS = 310000
 OTP_EXPIRY_SECONDS = 600  # 10 minutes
 OTP_MAX_ATTEMPTS = 5
+ORDER_TOKEN_TTL_SECONDS = 86400  # 24 hours
 
 
 def hash_password(password: str) -> str:
@@ -1587,6 +1956,58 @@ def generate_otp_code() -> str:
 
 def hash_otp_code(otp_code: str, salt: str) -> str:
     return hashlib.sha256(f"{salt}:{otp_code}".encode("utf-8")).hexdigest()
+
+
+def _format_display_datetime(raw_value: str) -> str:
+    val = str(raw_value or "").strip()
+    if not val:
+        return "Not specified"
+    for fmt in ("%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            dt = datetime.strptime(val, fmt)
+            return dt.strftime("%d %b %Y, %I:%M %p")
+        except ValueError:
+            continue
+    return val
+
+
+def _create_accept_order_token(food_id: int, receiver_email: str, receiver_name: str) -> str:
+    payload_obj = {
+        "food_id": int(food_id),
+        "email": str(receiver_email).strip().lower(),
+        "name": str(receiver_name).strip(),
+        "exp": int(time.time()) + ORDER_TOKEN_TTL_SECONDS,
+    }
+    payload_bytes = json.dumps(payload_obj, separators=(",", ":")).encode("utf-8")
+    payload_b64 = base64.urlsafe_b64encode(payload_bytes).decode("ascii").rstrip("=")
+    sig = hmac.new(
+        SESSION_SECRET.encode("utf-8"),
+        payload_b64.encode("utf-8"),
+        hashlib.sha256
+    ).hexdigest()
+    return f"{payload_b64}.{sig}"
+
+
+def _verify_accept_order_token(token: str):
+    try:
+        parts = str(token or "").strip().split(".")
+        if len(parts) != 2:
+            return None
+        payload_b64, sig = parts
+        expected_sig = hmac.new(
+            SESSION_SECRET.encode("utf-8"),
+            payload_b64.encode("utf-8"),
+            hashlib.sha256
+        ).hexdigest()
+        if not secrets.compare_digest(sig, expected_sig):
+            return None
+        padded = payload_b64 + "=" * (-len(payload_b64) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        if int(time.time()) > int(payload.get("exp", 0)):
+            return None
+        return payload
+    except Exception:
+        return None
 
 
 def send_resend_otp_email(to_email: str, user_name: str, otp_code: str) -> tuple[bool, str]:
@@ -1651,7 +2072,7 @@ def _get_registered_receiver_emails() -> list[dict]:
     try:
         rows = conn.execute(
             """
-            SELECT name, email
+            SELECT id, name, email
             FROM users
             WHERE LOWER(role) = 'receiver'
               AND email IS NOT NULL
@@ -1670,7 +2091,7 @@ def _get_registered_receiver_emails() -> list[dict]:
         if not email or "@" not in email or email in seen_emails:
             continue
         seen_emails.add(email)
-        receivers.append({"name": name, "email": email})
+        receivers.append({"id": row["id"], "name": name, "email": email})
 
     return receivers
 
@@ -1703,6 +2124,7 @@ def _send_resend_payload(url: str, api_key: str, payload) -> bool:
 
 
 def notify_registered_receivers_by_email(
+    food_id: int,
     food_name: str,
     quantity: str,
     food_type: str,
@@ -1711,7 +2133,9 @@ def notify_registered_receivers_by_email(
     contact: str,
     available_until: str = "",
     latitude=None,
-    longitude=None
+    longitude=None,
+    photo_url: str = "",
+    base_url: str = ""
 ):
     api_key = os.getenv("RESEND_API_KEY", "").strip()
     sender_email = os.getenv(
@@ -1727,10 +2151,14 @@ def notify_registered_receivers_by_email(
     if not receivers:
         return
 
+    site_base = (base_url or PUBLIC_BASE_URL or "https://annasetuai.co.in").rstrip("/")
+
     if latitude is not None and longitude is not None:
         maps_url = f"https://www.google.com/maps/search/?api=1&query={latitude},{longitude}"
     else:
         maps_url = f"https://www.google.com/maps/search/?api=1&query={urllib.parse.quote(location)}"
+
+    formatted_until = _format_display_datetime(available_until)
 
     safe_food = html.escape(food_name)
     safe_qty = html.escape(quantity)
@@ -1738,45 +2166,117 @@ def notify_registered_receivers_by_email(
     safe_loc = html.escape(location)
     safe_provider = html.escape(provider_name)
     safe_contact = html.escape(contact)
-    safe_until = html.escape(available_until) if available_until else "Not specified"
+    safe_until = html.escape(formatted_until)
     safe_maps = html.escape(maps_url, quote=True)
+    safe_app_url = html.escape(f"{site_base}/available-foods", quote=True)
+
+    full_photo_url = ""
+    if photo_url:
+        full_photo_url = photo_url if photo_url.startswith("http") else f"{site_base}{photo_url}"
+
+    photo_section_html = ""
+    if full_photo_url:
+        safe_photo = html.escape(full_photo_url, quote=True)
+        photo_section_html = f"""
+        <tr>
+            <td style="padding: 0;">
+                <img src="{safe_photo}" alt="{safe_food}" width="520" style="display: block; width: 100%; max-height: 240px; object-fit: cover; border-bottom: 1px solid #e2e8f0;" />
+            </td>
+        </tr>
+        """
 
     subject = f"New Food Available: {food_name} ({quantity}) — Annasetu AI"
 
     email_items = []
     for rec in receivers:
         safe_rec_name = html.escape(rec["name"])
+        accept_link = f"{site_base}/accept-order-email?token={urllib.parse.quote(_create_accept_order_token(food_id or 0, rec['email'], rec['name']))}"
+        safe_accept_url = html.escape(accept_link, quote=True)
+
         html_body = f"""
-        <div style="font-family: Arial, sans-serif; max-width: 540px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; color: #0f172a;">
-            <h2 style="color: #065f46; margin-top: 0;">New Surplus Food Posted on Annasetu AI</h2>
-            <p style="font-size: 14.5px; color: #334155;">Hi {safe_rec_name},</p>
-            <p style="font-size: 14.5px; color: #334155;">A provider has just posted surplus food for pickup:</p>
-            <table style="width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 14px;">
-                <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: 700; width: 38%;">Food Posted</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0;">{safe_food} ({safe_type})</td></tr>
-                <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: 700;">Quantity</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0;">{safe_qty}</td></tr>
-                <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: 700;">Available Until</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0;">{safe_until}</td></tr>
-                <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: 700;">Location</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0;">{safe_loc}</td></tr>
-                <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: 700;">Provider Name</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0;">{safe_provider}</td></tr>
-                <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: 700;">Contact Number</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0;"><a href="tel:{safe_contact}" style="color: #047857; font-weight: 700;">{safe_contact}</a></td></tr>
+        <div style="background-color: #f1f5f9; padding: 18px 10px; font-family: Arial, Helvetica, sans-serif;">
+            <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="max-width: 520px; margin: 0 auto; background-color: #ffffff; border: 1px solid #d1fae5; border-radius: 14px; overflow: hidden;">
+                <tr>
+                    <td style="background-color: #065f46; padding: 20px 22px; color: #ffffff;">
+                        <div style="font-size: 12px; font-weight: 700; letter-spacing: 0.8px; text-transform: uppercase; color: #a7f3d0; margin-bottom: 4px;">Annasetu AI • Surplus Food Alert</div>
+                        <h2 style="margin: 0; font-size: 20px; line-height: 1.3; color: #ffffff;">New Food Posted for Pickup</h2>
+                    </td>
+                </tr>
+                {photo_section_html}
+                <tr>
+                    <td style="padding: 20px 22px 10px 22px; color: #0f172a;">
+                        <p style="margin: 0 0 8px 0; font-size: 15px; color: #1e293b;">Hi <strong>{safe_rec_name}</strong>,</p>
+                        <p style="margin: 0 0 16px 0; font-size: 14px; line-height: 1.5; color: #475569;">A provider has just posted fresh surplus food near your community. Review the details below and tap <strong>Accept Order</strong> to claim pickup:</p>
+
+                        <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="border: 1px solid #e2e8f0; border-radius: 10px; border-collapse: collapse; font-size: 14px;">
+                            <tr style="background-color: #f8fafc;">
+                                <td style="padding: 10px 12px; border-bottom: 1px solid #e2e8f0; font-weight: 700; color: #334155; width: 38%;">Food Item</td>
+                                <td style="padding: 10px 12px; border-bottom: 1px solid #e2e8f0; color: #0f172a; font-weight: 600;">{safe_food} ({safe_type})</td>
+                            </tr>
+                            <tr>
+                                <td style="padding: 10px 12px; border-bottom: 1px solid #e2e8f0; font-weight: 700; color: #334155;">Quantity</td>
+                                <td style="padding: 10px 12px; border-bottom: 1px solid #e2e8f0; color: #0f172a;">{safe_qty}</td>
+                            </tr>
+                            <tr style="background-color: #f8fafc;">
+                                <td style="padding: 10px 12px; border-bottom: 1px solid #e2e8f0; font-weight: 700; color: #334155;">Available Until</td>
+                                <td style="padding: 10px 12px; border-bottom: 1px solid #e2e8f0; color: #0f172a;">{safe_until}</td>
+                            </tr>
+                            <tr>
+                                <td style="padding: 10px 12px; border-bottom: 1px solid #e2e8f0; font-weight: 700; color: #334155;">Pickup Location</td>
+                                <td style="padding: 10px 12px; border-bottom: 1px solid #e2e8f0; color: #0f172a;">{safe_loc}</td>
+                            </tr>
+                            <tr style="background-color: #f8fafc;">
+                                <td style="padding: 10px 12px; border-bottom: 1px solid #e2e8f0; font-weight: 700; color: #334155;">Provider Name</td>
+                                <td style="padding: 10px 12px; border-bottom: 1px solid #e2e8f0; color: #0f172a;">{safe_provider}</td>
+                            </tr>
+                            <tr>
+                                <td style="padding: 10px 12px; font-weight: 700; color: #334155;">Contact Number</td>
+                                <td style="padding: 10px 12px;"><a href="tel:{safe_contact}" style="color: #047857; font-weight: 700; text-decoration: none;">{safe_contact}</a></td>
+                            </tr>
+                        </table>
+                    </td>
+                </tr>
+                <tr>
+                    <td style="padding: 14px 22px 20px 22px;">
+                        <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%">
+                            <tr>
+                                <td style="padding-bottom: 10px;">
+                                    <a href="{safe_accept_url}" target="_blank" rel="noopener" style="display: block; width: 100%; box-sizing: border-box; background-color: #16a34a; color: #ffffff; text-align: center; text-decoration: none; padding: 13px 16px; border-radius: 10px; font-weight: 700; font-size: 15px;">Accept Order</a>
+                                </td>
+                            </tr>
+                            <tr>
+                                <td style="padding-bottom: 10px;">
+                                    <a href="{safe_maps}" target="_blank" rel="noopener" style="display: block; width: 100%; box-sizing: border-box; background-color: #0f766e; color: #ffffff; text-align: center; text-decoration: none; padding: 12px 16px; border-radius: 10px; font-weight: 700; font-size: 14px;">Open Location in Google Maps</a>
+                                </td>
+                            </tr>
+                            <tr>
+                                <td>
+                                    <a href="{safe_app_url}" target="_blank" rel="noopener" style="display: block; width: 100%; box-sizing: border-box; background-color: #1e293b; color: #ffffff; text-align: center; text-decoration: none; padding: 12px 16px; border-radius: 10px; font-weight: 700; font-size: 14px;">Open Receiver Dashboard</a>
+                                </td>
+                            </tr>
+                        </table>
+                    </td>
+                </tr>
+                <tr>
+                    <td style="padding: 12px 22px; background-color: #f8fafc; border-top: 1px solid #e2e8f0; font-size: 12px; color: #64748b; text-align: center;">
+                        Sent automatically by Annasetu AI • Reducing food waste together
+                    </td>
+                </tr>
             </table>
-            <div style="margin: 20px 0;">
-                <a href="{safe_maps}" target="_blank" rel="noopener" style="display: inline-block; background: #059669; color: #ffffff; text-decoration: none; padding: 10px 18px; border-radius: 8px; font-weight: 700; font-size: 14px; margin-right: 8px;">Open Location in Google Maps</a>
-                <a href="https://annasetuai.co.in/available-foods" target="_blank" rel="noopener" style="display: inline-block; background: #0f172a; color: #ffffff; text-decoration: none; padding: 10px 18px; border-radius: 8px; font-weight: 700; font-size: 14px;">Request Food</a>
-            </div>
-            <p style="font-size: 12.5px; color: #64748b;">Sent automatically by Annasetu AI.</p>
         </div>
         """
         text_body = (
             f"Hi {rec['name']},\n\n"
             f"New surplus food has been posted on Annasetu AI:\n"
-            f"- Food Posted: {food_name} ({food_type})\n"
+            f"- Food Item: {food_name} ({food_type})\n"
             f"- Quantity: {quantity}\n"
-            f"- Available Until: {available_until or 'Not specified'}\n"
-            f"- Location: {location}\n"
-            f"- Google Maps Link: {maps_url}\n"
+            f"- Available Until: {formatted_until}\n"
+            f"- Pickup Location: {location}\n"
             f"- Provider Name: {provider_name}\n"
-            f"- Contact: {contact}\n\n"
-            f"Request pickup at: https://annasetuai.co.in/available-foods\n"
+            f"- Contact: {contact}\n"
+            + (f"- Food Photo: {full_photo_url}\n" if full_photo_url else "")
+            + f"\nAccept Order: {accept_link}\n"
+            f"Google Maps: {maps_url}\n"
         )
         email_items.append({
             "from": sender_email,
@@ -2142,7 +2642,6 @@ async def api_nearby_care_centers(
             "directions_url": f"https://www.google.com/maps/dir/?api=1&destination={el_lat},{el_lon}"
         })
 
-    # 1. Verified Community Directory entries within radius
     for item in VERIFIED_COMMUNITY_CENTERS:
         _add_place(
             name=item["name"],
@@ -2153,7 +2652,6 @@ async def api_nearby_care_centers(
             phone=item.get("phone", "")
         )
 
-    # 2. Fast Photon API POI search
     for feat, default_cat in _fetch_photon_care_centers(lat, lon, radius_km):
         coords = (feat.get("geometry") or {}).get("coordinates") or []
         props = feat.get("properties") or {}
@@ -2182,7 +2680,6 @@ async def api_nearby_care_centers(
             address=address
         )
 
-    # 3. Registered Annasetu AI receivers saved in database
     try:
         for rec in database.get_all_receiver_locations():
             rec = dict(rec)
@@ -2211,6 +2708,244 @@ async def api_nearby_care_centers(
         "radius_km": radius_km,
         "places": final_places
     }
+
+
+# ============================================================
+# GMAIL ONE-TAP "ACCEPT ORDER" ENDPOINT & PROVIDER API
+# ============================================================
+
+def _render_order_status_page(title: str, subtitle: str, details: list[tuple[str, str]], success: bool = True) -> HTMLResponse:
+    badge_bg = "#dcfce7" if success else "#fee2e2"
+    badge_fg = "#166534" if success else "#991b1b"
+    badge_text = "ORDER CONFIRMED" if success else "ORDER NOTICE"
+    rows_html = "".join(
+        f"<tr><td style='padding:9px 12px;border-bottom:1px solid #e2e8f0;font-weight:700;color:#334155;width:40%;'>{html.escape(k)}</td>"
+        f"<td style='padding:9px 12px;border-bottom:1px solid #e2e8f0;color:#0f172a;'>{html.escape(v)}</td></tr>"
+        for k, v in details if v
+    )
+    table_html = (
+        f"<table style='width:100%;border-collapse:collapse;margin:16px 0;font-size:14px;border:1px solid #e2e8f0;border-radius:10px;'>{rows_html}</table>"
+        if rows_html else ""
+    )
+    page_html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{html.escape(title)} — Annasetu AI</title>
+</head>
+<body style="margin:0;padding:24px 12px;background:#f0fdf4;font-family:Arial,Helvetica,sans-serif;color:#0f172a;">
+  <div style="max-width:480px;margin:20px auto;background:#ffffff;border:1px solid #bbf7d0;border-radius:16px;padding:24px;box-shadow:0 10px 25px rgba(6,95,70,0.1);">
+    <span style="display:inline-block;background:{badge_bg};color:{badge_fg};font-size:11.5px;font-weight:700;padding:4px 10px;border-radius:999px;margin-bottom:10px;">{badge_text}</span>
+    <h2 style="margin:0 0 8px 0;font-size:21px;color:#065f46;">{html.escape(title)}</h2>
+    <p style="margin:0 0 14px 0;font-size:14.5px;line-height:1.5;color:#475569;">{html.escape(subtitle)}</p>
+    {table_html}
+    <a href="/receiver-dashboard" style="display:block;width:100%;box-sizing:border-box;text-align:center;background:#059669;color:#ffffff;text-decoration:none;padding:12px 16px;border-radius:10px;font-weight:700;font-size:14.5px;margin-top:12px;">Open Receiver Dashboard</a>
+  </div>
+</body>
+</html>"""
+    return HTMLResponse(content=page_html, status_code=200 if success else 400)
+
+
+@app.get("/accept-order-email", response_class=HTMLResponse)
+async def accept_order_from_email(token: str = Query(...)):
+    payload = _verify_accept_order_token(token)
+    if not payload:
+        return _render_order_status_page(
+            "Invalid or Expired Link",
+            "This order acceptance link has expired or is invalid. Please open Annasetu AI to check currently available food.",
+            [],
+            success=False
+        )
+
+    food_id = int(payload.get("food_id") or 0)
+    receiver_email = str(payload.get("email") or "").strip().lower()
+    receiver_name = str(payload.get("name") or "Receiver").strip()
+
+    if food_id <= 0 or not receiver_email:
+        return _render_order_status_page(
+            "Invalid Order Details",
+            "Could not identify the food listing for this link.",
+            [],
+            success=False
+        )
+
+    food = database.get_food_by_id(food_id)
+    if not food:
+        return _render_order_status_page(
+            "Food Listing Unavailable",
+            "This food listing is no longer available.",
+            [],
+            success=False
+        )
+
+    food = dict(food)
+    food_name = str(food.get("food_name") or "Surplus Food")
+    provider_id = food.get("provider_id")
+    provider_name = str(food.get("provider_name") or "Provider")
+    provider_contact = str(food.get("contact") or "")
+    location = str(food.get("location") or "")
+
+    receiver_user = None
+    try:
+        receiver_user = database.get_user_by_email(receiver_email)
+    except Exception:
+        receiver_user = None
+
+    receiver_id = receiver_user["id"] if receiver_user else None
+    if receiver_user and receiver_user.get("name"):
+        receiver_name = str(receiver_user["name"])
+
+    _ensure_auxiliary_tables()
+    conn = database.get_connection()
+    try:
+        existing_accepted = conn.execute(
+            """
+            SELECT receiver_email, receiver_name, accepted_at
+            FROM gmail_order_acceptances
+            WHERE food_id=?
+            ORDER BY id ASC
+            LIMIT 1
+            """,
+            (food_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+
+    if existing_accepted:
+        accepted_by_email = str(existing_accepted["receiver_email"] or "").lower()
+        if accepted_by_email == receiver_email:
+            return _render_order_status_page(
+                "Order Already Accepted",
+                "You have already accepted this food order via Gmail. The provider can see your details on their dashboard.",
+                [
+                    ("Food Item", food_name),
+                    ("Quantity", str(food.get("quantity") or "")),
+                    ("Pickup Location", location),
+                    ("Provider", provider_name),
+                    ("Provider Contact", provider_contact),
+                ],
+                success=True
+            )
+        return _render_order_status_page(
+            "Already Claimed by Another Receiver",
+            "Another receiver has already accepted this food order. Check Annasetu AI for other nearby listings.",
+            [("Food Item", food_name)],
+            success=False
+        )
+
+    accepted_at = datetime.now().strftime("%d %b %Y, %I:%M %p")
+    contact_label = receiver_email
+
+    # 1. Insert into standard food_requests table and mark accepted so it appears in Provider Dashboard
+    try:
+        req_result = database.create_food_request(
+            food_id=food_id,
+            receiver_name=f"{receiver_name} ({receiver_email})",
+            receiver_contact=contact_label,
+            receiver_organization="Accepted via Gmail",
+            receiver_id=receiver_id
+        )
+        req_id = req_result.get("request_id") if isinstance(req_result, dict) else None
+        if not req_id:
+            conn = database.get_connection()
+            try:
+                last_row = conn.execute(
+                    "SELECT id FROM food_requests WHERE food_id=? ORDER BY id DESC LIMIT 1",
+                    (food_id,)
+                ).fetchone()
+                if last_row:
+                    req_id = last_row["id"]
+            finally:
+                conn.close()
+        if req_id:
+            database.update_food_request_status(int(req_id), "accepted")
+    except Exception as exc:
+        print("GMAIL ORDER FOOD_REQUESTS SYNC ERROR:", exc)
+
+    # 2. Save in gmail_order_acceptances for dedicated Provider Dashboard tracking
+    conn = database.get_connection()
+    try:
+        conn.execute(
+            """
+            INSERT INTO gmail_order_acceptances
+                (food_id, provider_id, receiver_id, receiver_name, receiver_email, receiver_contact, food_name, accepted_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                food_id,
+                provider_id,
+                receiver_id,
+                receiver_name,
+                receiver_email,
+                contact_label,
+                food_name,
+                accepted_at,
+            )
+        )
+        conn.commit()
+    except Exception as exc:
+        print("SAVE GMAIL ORDER ACCEPTANCE ERROR:", exc)
+    finally:
+        conn.close()
+
+    # 3. Create in-app notification for the provider
+    if provider_id:
+        try:
+            database.create_notification(
+                provider_id,
+                f"{receiver_name} ({receiver_email}) accepted your food order via Gmail: {food_name}"
+            )
+        except Exception as exc:
+            print("GMAIL ACCEPT PROVIDER NOTIFY ERROR:", exc)
+
+    return _render_order_status_page(
+        "Order Accepted Successfully!",
+        "Your acceptance has been recorded and sent to the provider's dashboard. Please coordinate pickup with the provider below:",
+        [
+            ("Food Item", food_name),
+            ("Quantity", str(food.get("quantity") or "")),
+            ("Pickup Location", location),
+            ("Provider Name", provider_name),
+            ("Provider Contact", provider_contact),
+            ("Accepted By", f"{receiver_name} ({receiver_email})"),
+        ],
+        success=True
+    )
+
+
+@app.get("/api/provider/gmail-accepted-orders")
+async def api_provider_gmail_accepted_orders(request: Request):
+    user = require_login(request)
+    if not user:
+        return JSONResponse(status_code=401, content={"success": False, "message": "Please login first."})
+    if not user_has_role(user, "provider"):
+        return JSONResponse(status_code=403, content={"success": False, "message": "Only providers can view accepted orders."})
+
+    _ensure_auxiliary_tables()
+    conn = database.get_connection()
+    try:
+        rows = conn.execute(
+            """
+            SELECT g.id, g.food_id, g.receiver_name, g.receiver_email, g.receiver_contact,
+                   g.food_name, g.accepted_at, p.photo_url
+            FROM gmail_order_acceptances g
+            LEFT JOIN food f ON f.id = g.food_id
+            LEFT JOIN food_photos p ON p.food_id = g.food_id
+            WHERE g.provider_id = ? OR f.provider_id = ?
+            ORDER BY g.id DESC
+            LIMIT 50
+            """,
+            (user["id"], user["id"])
+        ).fetchall()
+    except Exception as exc:
+        print("FETCH GMAIL ACCEPTED ORDERS ERROR:", exc)
+        rows = []
+    finally:
+        conn.close()
+
+    orders = [dict(r) for r in rows]
+    return {"success": True, "orders": orders}
 
 
 # ============================================================
@@ -2695,8 +3430,37 @@ async def receiver_alias(request: Request):
 
 
 # ============================================================
-# ADD FOOD PAGE & FORM
+# ADD FOOD PAGE & FORM (WITH FOOD PHOTO UPLOAD + GMAIL ALERT)
 # ============================================================
+
+def _save_uploaded_food_photo(photo_base64: str) -> str:
+    raw = str(photo_base64 or "").strip()
+    if not raw:
+        return ""
+    if "," in raw and raw.startswith("data:image/"):
+        raw = raw.split(",", 1)[1]
+    try:
+        img_bytes = base64.b64decode(raw, validate=True)
+    except Exception:
+        return ""
+    # Limit to 5 MB
+    if not img_bytes or len(img_bytes) > 5 * 1024 * 1024:
+        return ""
+
+    ext = "jpg"
+    if img_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        ext = "png"
+    elif img_bytes[:4] == b"RIFF" and img_bytes[8:12] == b"WEBP":
+        ext = "webp"
+    elif not img_bytes.startswith(b"\xff\xd8\xff"):
+        return ""
+
+    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    filename = f"food_{int(time.time())}_{secrets.token_hex(4)}.{ext}"
+    file_path = UPLOADS_DIR / filename
+    file_path.write_bytes(img_bytes)
+    return f"/static/uploads/{filename}"
+
 
 @app.get("/add-food", response_class=HTMLResponse)
 async def add_food_page(request: Request):
@@ -2774,6 +3538,8 @@ async def post_food(request: Request):
     if not contact:
         return JSONResponse(status_code=400, content={"success": False, "message": "Contact is required."})
 
+    photo_url = _save_uploaded_food_photo(data.get("food_photo_base64", ""))
+
     try:
         result = database.add_food(
             food_name=food_name,
@@ -2816,6 +3582,19 @@ async def post_food(request: Request):
 
     if response_data.get("success"):
         food_id = response_data.get("food_id")
+        if not food_id:
+            conn = database.get_connection()
+            try:
+                last_food = conn.execute("SELECT id FROM food ORDER BY id DESC LIMIT 1").fetchone()
+                if last_food:
+                    food_id = last_food["id"]
+            finally:
+                conn.close()
+
+        if food_id and photo_url:
+            _save_food_photo_record(int(food_id), photo_url)
+            response_data["photo_url"] = photo_url
+
         if food_id:
             try:
                 nearby_receivers = (
@@ -2834,9 +3613,13 @@ async def post_food(request: Request):
                 print("FOOD NOTIFICATION ERROR:", e)
 
         try:
+            req_base = str(request.base_url).rstrip("/")
+            if "127.0.0.1" in req_base or "localhost" in req_base:
+                req_base = PUBLIC_BASE_URL
             threading.Thread(
                 target=notify_registered_receivers_by_email,
                 kwargs={
+                    "food_id": int(food_id or 0),
                     "food_name": food_name,
                     "quantity": quantity,
                     "food_type": food_type,
@@ -2846,6 +3629,8 @@ async def post_food(request: Request):
                     "available_until": available_until,
                     "latitude": latitude,
                     "longitude": longitude,
+                    "photo_url": photo_url,
+                    "base_url": req_base,
                 },
                 daemon=True
             ).start()

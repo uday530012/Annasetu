@@ -3,6 +3,7 @@
 # ============================================================
 
 import os
+import html
 import hashlib
 import secrets
 import re
@@ -360,10 +361,10 @@ except Exception as e:
 # ============================================================
 # UI ENHANCEMENTS INJECTED INTO HTML PAGES
 # (Navbar Mobile Alignment, Show Password, Strict Client Validation,
-#  & Real-Time Nearby NGOs / Anganwadi / Orphanages / Old Age Homes Map)
+#  Dual-Role Login Buttons, & 50 km Live Nearby Care Map)
 # ============================================================
 
-UI_ENHANCEMENTS_SNIPPET = """
+UI_ENHANCEMENTS_SNIPPET = r"""
 <style id="annasetu-ui-enhancements-css">
   /* 1. Clean Single-Row Navbar Order & Mobile Alignment */
   nav, .navbar, header nav, .top-nav {
@@ -478,7 +479,56 @@ UI_ENHANCEMENTS_SNIPPET = """
     display: none;
   }
 
-  /* 4. Nearby NGOs, Anganwadi, Orphanages & Old Age Homes Live Map Panel */
+  /* 4. Dual Login Buttons (Provider / Receiver) & Error Alert */
+  .annasetu-login-alert {
+    background: #fef2f2;
+    border: 1px solid #fecaca;
+    color: #b91c1c;
+    border-radius: 10px;
+    padding: 10px 12px;
+    font-size: 13px;
+    font-weight: 500;
+    margin-bottom: 14px;
+    line-height: 1.45;
+    text-align: left;
+  }
+  .annasetu-login-role-group {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+    margin-top: 14px;
+    width: 100%;
+  }
+  .annasetu-login-role-btn {
+    border: none;
+    border-radius: 10px;
+    padding: 11px 10px;
+    font-size: 13.5px;
+    font-weight: 700;
+    color: #ffffff;
+    cursor: pointer;
+    transition: opacity 0.15s ease, transform 0.1s ease;
+    width: 100%;
+  }
+  .annasetu-login-role-btn:hover {
+    opacity: 0.92;
+  }
+  .annasetu-login-role-btn:active {
+    transform: scale(0.98);
+  }
+  .annasetu-login-role-btn.provider {
+    background: #16a34a;
+  }
+  .annasetu-login-role-btn.receiver {
+    background: #0f766e;
+  }
+  @media (max-width: 420px) {
+    .annasetu-login-role-group {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  /* 5. Nearby NGOs, Anganwadi, Orphanages & Old Age Homes Live Map Panel */
   #annasetu-care-launcher {
     max-width: 1100px;
     margin: 14px auto;
@@ -592,7 +642,7 @@ UI_ENHANCEMENTS_SNIPPET = """
     display: flex;
     flex-wrap: wrap;
     gap: 8px;
-    margin-bottom: 12px;
+    margin-bottom: 10px;
   }
   .annasetu-filter-pill {
     padding: 6px 12px;
@@ -608,6 +658,24 @@ UI_ENHANCEMENTS_SNIPPET = """
     background: #065f46;
     border-color: #065f46;
     color: #ffffff;
+  }
+  .annasetu-gmaps-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    margin-bottom: 12px;
+    font-size: 12px;
+    color: #475569;
+  }
+  .annasetu-gmaps-bar a {
+    text-decoration: none;
+    padding: 4px 10px;
+    border-radius: 6px;
+    background: #eff6ff;
+    border: 1px solid #bfdbfe;
+    color: #1d4ed8;
+    font-weight: 600;
   }
   #annasetu-care-map {
     width: 100%;
@@ -694,24 +762,24 @@ UI_ENHANCEMENTS_SNIPPET = """
     if (domain !== "gmail.com" && domain !== "googlemail.com") return false;
     if (!/^[a-z0-9](?:[a-z0-9.]*[a-z0-9])?$/.test(local)) return false;
     if (local.includes("..")) return false;
-    const stripped = local.replace(/\\./g, "");
+    const stripped = local.replace(/\./g, "");
     if (stripped.length < 6 || stripped.length > 30) return false;
-    if (/^\\d+$/.test(stripped)) return false;
+    if (/^\d+$/.test(stripped)) return false;
     if (new Set(stripped).size === 1) return false;
     return true;
   }
 
   function isValidIndianMobile(raw) {
     const text = String(raw || "").trim();
-    if (!/^[+0-9()\\s.-]+$/.test(text)) return false;
-    const digits = text.replace(/\\D/g, "");
+    if (!/^[+0-9()\s.-]+$/.test(text)) return false;
+    const digits = text.replace(/\D/g, "");
     let ten = "";
     if (digits.length === 10) ten = digits;
     else if (digits.length === 11 && digits.startsWith("0")) ten = digits.slice(1);
     else if (digits.length === 12 && digits.startsWith("91")) ten = digits.slice(2);
     else return false;
 
-    if (!/^[6-9]\\d{9}$/.test(ten)) return false;
+    if (!/^[6-9]\d{9}$/.test(ten)) return false;
     if (new Set(ten).size <= 2) return false;
     if (ten.slice(0, 5) === ten.slice(5)) return false;
     const blocked = new Set([
@@ -724,6 +792,19 @@ UI_ENHANCEMENTS_SNIPPET = """
     ]);
     if (blocked.has(ten)) return false;
     return true;
+  }
+
+  function haversineKm(lat1, lon1, lat2, lon2) {
+    const R = 6371;
+    const dLat = ((lat2 - lat1) * Math.PI) / 180;
+    const dLon = ((lon2 - lon1) * Math.PI) / 180;
+    const a =
+      Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+      Math.cos((lat1 * Math.PI) / 180) *
+        Math.cos((lat2 * Math.PI) / 180) *
+        Math.sin(dLon / 2) *
+        Math.sin(dLon / 2);
+    return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
   }
 
   function attachHint(input) {
@@ -835,6 +916,58 @@ UI_ENHANCEMENTS_SNIPPET = """
     });
   }
 
+  function initDualRoleLogin() {
+    if (window.location.pathname !== "/login") return;
+    const form = document.querySelector('form[action="/login"], form');
+    if (!form || form.dataset.dualLoginEnhanced === "1") return;
+    form.dataset.dualLoginEnhanced = "1";
+
+    const params = new URLSearchParams(window.location.search);
+    const errorMsg = params.get("error");
+    if (errorMsg) {
+      const alertBox = document.createElement("div");
+      alertBox.className = "annasetu-login-alert";
+      alertBox.setAttribute("role", "alert");
+      alertBox.textContent = errorMsg;
+      form.insertAdjacentElement("afterbegin", alertBox);
+      if (window.history && window.history.replaceState) {
+        window.history.replaceState({}, document.title, "/login");
+      }
+    }
+
+    const roleInput = document.createElement("input");
+    roleInput.type = "hidden";
+    roleInput.name = "login_role";
+    roleInput.value = "";
+    form.appendChild(roleInput);
+
+    const submitBtn = form.querySelector('button[type="submit"], input[type="submit"]');
+    if (!submitBtn) return;
+
+    const btnGroup = document.createElement("div");
+    btnGroup.className = "annasetu-login-role-group";
+
+    const providerBtn = document.createElement("button");
+    providerBtn.type = "submit";
+    providerBtn.className = "annasetu-login-role-btn provider";
+    providerBtn.textContent = "Login as Provider";
+    providerBtn.addEventListener("click", function () {
+      roleInput.value = "provider";
+    });
+
+    const receiverBtn = document.createElement("button");
+    receiverBtn.type = "submit";
+    receiverBtn.className = "annasetu-login-role-btn receiver";
+    receiverBtn.textContent = "Login as Receiver";
+    receiverBtn.addEventListener("click", function () {
+      roleInput.value = "receiver";
+    });
+
+    btnGroup.appendChild(providerBtn);
+    btnGroup.appendChild(receiverBtn);
+    submitBtn.replaceWith(btnGroup);
+  }
+
   function loadLeafletAssets(callback) {
     if (window.L) {
       callback();
@@ -876,7 +1009,7 @@ UI_ENHANCEMENTS_SNIPPET = """
       <div class="annasetu-care-banner">
         <div class="annasetu-care-banner-text">
           <h3>Nearby NGOs, Anganwadi Centers, Orphanages &amp; Old Age Homes</h3>
-          <p>Detect community care centers around your live GPS or any searched area with real-time map tracking &amp; details.</p>
+          <p>Detect community care centers within 50 km around your live GPS or any searched area with real-time map tracking &amp; details.</p>
         </div>
         <button type="button" id="annasetu-care-toggle-btn" class="annasetu-care-open-btn">
           Open Live Care Map
@@ -894,9 +1027,10 @@ UI_ENHANCEMENTS_SNIPPET = """
             <button type="button" id="annasetu-area-search-btn" class="primary">Search Area</button>
             <select id="annasetu-care-radius" aria-label="Search radius">
               <option value="5">Within 5 km</option>
-              <option value="10" selected>Within 10 km</option>
+              <option value="10">Within 10 km</option>
               <option value="20">Within 20 km</option>
               <option value="30">Within 30 km</option>
+              <option value="50" selected>Within 50 km</option>
             </select>
             <button type="button" id="annasetu-refresh-gps-btn">Use Live GPS</button>
             <button type="button" id="annasetu-care-close-btn">Hide Map</button>
@@ -911,6 +1045,7 @@ UI_ENHANCEMENTS_SNIPPET = """
           <button type="button" class="annasetu-filter-pill" data-cat="Old Age Home">Old Age Homes</button>
         </div>
 
+        <div class="annasetu-gmaps-bar" id="annasetu-gmaps-bar"></div>
         <div id="annasetu-care-map"></div>
         <div id="annasetu-care-status">Click "Open Live Care Map" to start real-time location detection.</div>
         <div class="annasetu-care-grid" id="annasetu-care-list"></div>
@@ -932,6 +1067,7 @@ UI_ENHANCEMENTS_SNIPPET = """
     const areaSearchBtn = document.getElementById("annasetu-area-search-btn");
     const radiusSelect = document.getElementById("annasetu-care-radius");
     const gpsLabel = document.getElementById("annasetu-gps-label");
+    const gmapsBar = document.getElementById("annasetu-gmaps-bar");
     const statusEl = document.getElementById("annasetu-care-status");
     const listEl = document.getElementById("annasetu-care-list");
 
@@ -962,6 +1098,16 @@ UI_ENHANCEMENTS_SNIPPET = """
         .replace(/"/g, "&quot;");
     }
 
+    function updateGoogleMapsShortcuts(lat, lon) {
+      const z = "12z";
+      gmapsBar.innerHTML =
+        "<span>Live Google Maps backup:</span>" +
+        '<a target="_blank" rel="noopener" href="https://www.google.com/maps/search/anganwadi+center/@' + lat + "," + lon + "," + z + '">Anganwadi Centers</a>' +
+        '<a target="_blank" rel="noopener" href="https://www.google.com/maps/search/orphanage/@' + lat + "," + lon + "," + z + '">Orphanages</a>' +
+        '<a target="_blank" rel="noopener" href="https://www.google.com/maps/search/old+age+home/@' + lat + "," + lon + "," + z + '">Old Age Homes</a>' +
+        '<a target="_blank" rel="noopener" href="https://www.google.com/maps/search/NGO/@' + lat + "," + lon + "," + z + '">NGOs</a>';
+    }
+
     function setActiveCategory(cat) {
       selectedCategory = cat;
       document.querySelectorAll(".annasetu-filter-pill").forEach(function (p) {
@@ -984,7 +1130,7 @@ UI_ENHANCEMENTS_SNIPPET = """
       if (!filtered.length) {
         listEl.innerHTML =
           '<div class="annasetu-care-card"><div class="annasetu-care-meta">' +
-          'No centers found in this filter/radius. Tap <strong>All Centers</strong> or expand the radius to 20 km / 30 km.' +
+          'No centers matched this exact filter in this radius. Click <strong>All Centers</strong>, expand to 50 km, or use the Live Google Maps backup links above.' +
           "</div></div>";
         return;
       }
@@ -1033,31 +1179,100 @@ UI_ENHANCEMENTS_SNIPPET = """
       }).join("");
     }
 
+    async function fetchBrowserPhotonCenters(lat, lon, radiusKm) {
+      const queries = [
+        { q: "anganwadi", cat: "Anganwadi" },
+        { q: "orphanage", cat: "Orphanage" },
+        { q: "old age home", cat: "Old Age Home" },
+        { q: "NGO", cat: "NGO" },
+        { q: "ashram", cat: "Orphanage" },
+        { q: "charitable trust", cat: "NGO" }
+      ];
+      const found = [];
+      await Promise.all(
+        queries.map(async function (item) {
+          try {
+            const url =
+              "https://photon.komoot.io/api/?q=" + encodeURIComponent(item.q) +
+              "&lat=" + encodeURIComponent(lat) +
+              "&lon=" + encodeURIComponent(lon) +
+              "&limit=15";
+            const resp = await fetch(url);
+            if (!resp.ok) return;
+            const json = await resp.json();
+            (json.features || []).forEach(function (f) {
+              const coords = f.geometry && f.geometry.coordinates;
+              const props = f.properties || {};
+              if (!coords || coords.length < 2) return;
+              const pLon = Number(coords[0]);
+              const pLat = Number(coords[1]);
+              const dist = haversineKm(lat, lon, pLat, pLon);
+              if (!Number.isFinite(dist) || dist > radiusKm) return;
+              const name = props.name || props.street || "";
+              if (!name) return;
+              const addrParts = [props.street, props.district, props.locality, props.city, props.state, props.postcode].filter(Boolean);
+              const lower = (name + " " + (props.osm_value || "")).toLowerCase();
+              let cat = item.cat;
+              if (lower.includes("anganwadi") || lower.includes("balwadi")) cat = "Anganwadi";
+              else if (lower.includes("orphan") || lower.includes("balashram") || lower.includes("children")) cat = "Orphanage";
+              else if (lower.includes("old age") || lower.includes("vridh") || lower.includes("elder") || lower.includes("senior")) cat = "Old Age Home";
+              else if (lower.includes("ngo") || lower.includes("trust") || lower.includes("foundation") || lower.includes("seva")) cat = "NGO";
+
+              found.push({
+                name: name,
+                category: cat,
+                distance_km: Number(dist.toFixed(2)),
+                address: addrParts.join(", "),
+                phone: "",
+                opening_hours: "",
+                latitude: pLat,
+                longitude: pLon,
+                directions_url: "https://www.google.com/maps/dir/?api=1&destination=" + pLat + "," + pLon
+              });
+            });
+          } catch (e) {}
+        })
+      );
+      return found;
+    }
+
     async function fetchNearbyCenters(lat, lon) {
-      const radiusKm = radiusSelect.value || "10";
+      const radiusKm = Number(radiusSelect.value || "50");
+      updateGoogleMapsShortcuts(lat, lon);
       statusEl.textContent = "Scanning nearby NGOs, Anganwadi centers, orphanages, and old age homes within " + radiusKm + " km...";
-      try {
-        const res = await fetch(
+
+      const merged = [];
+      const seen = new Set();
+
+      function pushPlace(p) {
+        if (!p || !p.name) return;
+        const key = p.name.toLowerCase().trim() + "|" + Number(p.latitude).toFixed(3) + "|" + Number(p.longitude).toFixed(3);
+        if (seen.has(key)) return;
+        seen.add(key);
+        merged.push(p);
+      }
+
+      const [serverResult, browserPhotonResult] = await Promise.all([
+        fetch(
           "/api/nearby-care-centers?latitude=" + encodeURIComponent(lat) +
           "&longitude=" + encodeURIComponent(lon) +
           "&radius_km=" + encodeURIComponent(radiusKm)
-        );
-        const data = await res.json();
-        if (!data.success) {
-          statusEl.textContent = data.message || "Unable to fetch nearby centers right now.";
-          return;
-        }
-        cachedPlaces = data.places || [];
-        lastFetchedLat = lat;
-        lastFetchedLon = lon;
-        setActiveCategory("ALL");
-        statusEl.textContent =
-          "Showing " + cachedPlaces.length + " nearby care centers within " + radiusKm + " km" +
-          (data.notice ? " (" + data.notice + ")" : ".");
-        renderPlaces();
-      } catch (err) {
-        statusEl.textContent = "Network error while loading nearby care centers. Please tap Search Area or Use Live GPS.";
-      }
+        )
+          .then(function (r) { return r.json(); })
+          .catch(function () { return { success: false, places: [] }; }),
+        fetchBrowserPhotonCenters(lat, lon, radiusKm).catch(function () { return []; })
+      ]);
+
+      (serverResult.places || []).forEach(pushPlace);
+      (browserPhotonResult || []).forEach(pushPlace);
+
+      merged.sort(function (a, b) { return a.distance_km - b.distance_km; });
+      cachedPlaces = merged;
+      lastFetchedLat = lat;
+      lastFetchedLon = lon;
+      setActiveCategory("ALL");
+      statusEl.textContent = "Showing " + cachedPlaces.length + " nearby care centers within " + radiusKm + " km.";
+      renderPlaces();
     }
 
     function updateUserPosition(lat, lon, labelText, forceFetch, recenter) {
@@ -1066,7 +1281,7 @@ UI_ENHANCEMENTS_SNIPPET = """
       gpsLabel.textContent = labelText || ("Live GPS: " + lat.toFixed(4) + ", " + lon.toFixed(4));
 
       if (!mapInstance) {
-        mapInstance = window.L.map("annasetu-care-map").setView([lat, lon], 13);
+        mapInstance = window.L.map("annasetu-care-map").setView([lat, lon], 11);
         window.L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
           maxZoom: 19,
           attribution: "&copy; OpenStreetMap contributors"
@@ -1083,11 +1298,11 @@ UI_ENHANCEMENTS_SNIPPET = """
           opacity: 1,
           fillOpacity: 1
         }).addTo(mapInstance).bindPopup("<strong>Selected / Live Location</strong>");
-        mapInstance.setView([lat, lon], 13);
+        mapInstance.setView([lat, lon], 11);
       } else {
         userMarker.setLatLng([lat, lon]);
         if (recenter) {
-          mapInstance.setView([lat, lon], 13);
+          mapInstance.setView([lat, lon], 11);
         }
       }
 
@@ -1114,20 +1329,31 @@ UI_ENHANCEMENTS_SNIPPET = """
         setTimeout(function () {
           if (mapInstance) mapInstance.invalidateSize();
         }, 120);
+
+        try {
+          const pRes = await fetch("https://photon.komoot.io/api/?q=" + encodeURIComponent(query + ", India") + "&limit=1");
+          if (pRes.ok) {
+            const pJson = await pRes.json();
+            if (pJson.features && pJson.features.length > 0) {
+              const f = pJson.features[0];
+              const pLon = Number(f.geometry.coordinates[0]);
+              const pLat = Number(f.geometry.coordinates[1]);
+              const pr = f.properties || {};
+              const label = [pr.name, pr.city || pr.district, pr.state].filter(Boolean).join(", ") || query;
+              updateUserPosition(pLat, pLon, "Area: " + label, true, true);
+              return;
+            }
+          }
+        } catch (e) {}
+
         try {
           const res = await fetch("/api/geocode-area?q=" + encodeURIComponent(query));
           const data = await res.json();
           if (!data.success) {
-            statusEl.textContent = data.message || "Area not found. Try adding city name (e.g. Madhapur, Hyderabad).";
+            statusEl.textContent = data.message || "Area not found. Try adding city name (e.g. Kukatpally, Hyderabad).";
             return;
           }
-          updateUserPosition(
-            data.latitude,
-            data.longitude,
-            "Area: " + data.display_name,
-            true,
-            true
-          );
+          updateUserPosition(data.latitude, data.longitude, "Area: " + data.display_name, true, true);
         } catch (err) {
           statusEl.textContent = "Unable to search that area right now. Please try again.";
         }
@@ -1161,7 +1387,7 @@ UI_ENHANCEMENTS_SNIPPET = """
             updateUserPosition(
               17.3850,
               78.4867,
-              "GPS Blocked in Browser — Type your area/city or allow Location",
+              "GPS Blocked — Showing Hyderabad (or type your city above)",
               true,
               true
             );
@@ -1233,6 +1459,7 @@ UI_ENHANCEMENTS_SNIPPET = """
   function bootEnhancements() {
     initShowPassword();
     initStrictValidation();
+    initDualRoleLogin();
     initNearbyCareMap();
   }
 
@@ -1287,18 +1514,18 @@ def render_page(
     )
 
     try:
-        html = rendered.body.decode("utf-8")
-        if "</body>" in html:
-            html = html.replace("</body>", f"{UI_ENHANCEMENTS_SNIPPET}\n</body>", 1)
+        rendered_html = rendered.body.decode("utf-8")
+        if "</body>" in rendered_html:
+            rendered_html = rendered_html.replace("</body>", f"{UI_ENHANCEMENTS_SNIPPET}\n</body>", 1)
         else:
-            html = f"{html}\n{UI_ENHANCEMENTS_SNIPPET}"
-        return HTMLResponse(content=html, status_code=status_code)
+            rendered_html = f"{rendered_html}\n{UI_ENHANCEMENTS_SNIPPET}"
+        return HTMLResponse(content=rendered_html, status_code=status_code)
     except Exception:
         return rendered
 
 
 # ============================================================
-# PASSWORD & OTP HASHING - SECURITY STEP 2.5
+# PASSWORD, OTP & RECEIVER EMAIL ALERTS - SECURITY STEP 2.5
 # ============================================================
 
 PASSWORD_ITERATIONS = 310000
@@ -1369,6 +1596,7 @@ def send_resend_otp_email(to_email: str, user_name: str, otp_code: str) -> tuple
     if not api_key:
         return False, "Email verification service is not configured (missing RESEND_API_KEY)."
 
+    safe_user = html.escape(user_name)
     payload = {
         "from": sender_email,
         "to": [to_email],
@@ -1376,7 +1604,7 @@ def send_resend_otp_email(to_email: str, user_name: str, otp_code: str) -> tuple
         "html": f"""
         <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px;">
             <h2 style="color: #064e3b; margin-top: 0;">Annasetu AI Email Verification</h2>
-            <p style="color: #334155; font-size: 15px;">Hi {user_name},</p>
+            <p style="color: #334155; font-size: 15px;">Hi {safe_user},</p>
             <p style="color: #334155; font-size: 15px;">Use the 6-digit one-time password (OTP) below to complete your registration:</p>
             <div style="font-size: 32px; font-weight: 700; letter-spacing: 8px; text-align: center; background: #ecfdf5; color: #047857; padding: 16px; border-radius: 10px; margin: 20px 0;">
                 {otp_code}
@@ -1414,6 +1642,163 @@ def send_resend_otp_email(to_email: str, user_name: str, otp_code: str) -> tuple
     except Exception as exc:
         print("RESEND SEND ERROR:", exc)
         return False, "Unable to send verification email right now. Please try again in a moment."
+
+
+def _get_registered_receiver_emails() -> list[dict]:
+    receivers = []
+    seen_emails = set()
+    conn = database.get_connection()
+    try:
+        rows = conn.execute(
+            """
+            SELECT name, email
+            FROM users
+            WHERE LOWER(role) = 'receiver'
+              AND email IS NOT NULL
+              AND TRIM(email) != ''
+            """
+        ).fetchall()
+    except Exception as exc:
+        print("FETCH RECEIVER EMAILS ERROR:", exc)
+        return []
+    finally:
+        conn.close()
+
+    for row in rows:
+        email = str(row["email"] or "").strip().lower()
+        name = str(row["name"] or "Receiver").strip() or "Receiver"
+        if not email or "@" not in email or email in seen_emails:
+            continue
+        seen_emails.add(email)
+        receivers.append({"name": name, "email": email})
+
+    return receivers
+
+
+def _send_resend_payload(url: str, api_key: str, payload) -> bool:
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "AnnasetuAI/1.0"
+        },
+        method="POST"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return 200 <= resp.status < 300
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", errors="replace")
+        except Exception:
+            detail = str(exc)
+        print("RESEND FOOD ALERT HTTP ERROR:", exc.code, detail)
+        return False
+    except Exception as exc:
+        print("RESEND FOOD ALERT ERROR:", exc)
+        return False
+
+
+def notify_registered_receivers_by_email(
+    food_name: str,
+    quantity: str,
+    food_type: str,
+    location: str,
+    provider_name: str,
+    contact: str,
+    available_until: str = "",
+    latitude=None,
+    longitude=None
+):
+    api_key = os.getenv("RESEND_API_KEY", "").strip()
+    sender_email = os.getenv(
+        "RESEND_SENDER_EMAIL",
+        "Annasetu AI <noreply@annasetuai.co.in>"
+    ).strip()
+
+    if not api_key:
+        print("SKIPPING FOOD ALERT EMAILS: RESEND_API_KEY is not set.")
+        return
+
+    receivers = _get_registered_receiver_emails()
+    if not receivers:
+        return
+
+    if latitude is not None and longitude is not None:
+        maps_url = f"https://www.google.com/maps/search/?api=1&query={latitude},{longitude}"
+    else:
+        maps_url = f"https://www.google.com/maps/search/?api=1&query={urllib.parse.quote(location)}"
+
+    safe_food = html.escape(food_name)
+    safe_qty = html.escape(quantity)
+    safe_type = html.escape(food_type)
+    safe_loc = html.escape(location)
+    safe_provider = html.escape(provider_name)
+    safe_contact = html.escape(contact)
+    safe_until = html.escape(available_until) if available_until else "Not specified"
+    safe_maps = html.escape(maps_url, quote=True)
+
+    subject = f"New Food Available: {food_name} ({quantity}) — Annasetu AI"
+
+    email_items = []
+    for rec in receivers:
+        safe_rec_name = html.escape(rec["name"])
+        html_body = f"""
+        <div style="font-family: Arial, sans-serif; max-width: 540px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; color: #0f172a;">
+            <h2 style="color: #065f46; margin-top: 0;">New Surplus Food Posted on Annasetu AI</h2>
+            <p style="font-size: 14.5px; color: #334155;">Hi {safe_rec_name},</p>
+            <p style="font-size: 14.5px; color: #334155;">A provider has just posted surplus food for pickup:</p>
+            <table style="width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 14px;">
+                <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: 700; width: 38%;">Food Posted</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0;">{safe_food} ({safe_type})</td></tr>
+                <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: 700;">Quantity</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0;">{safe_qty}</td></tr>
+                <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: 700;">Available Until</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0;">{safe_until}</td></tr>
+                <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: 700;">Location</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0;">{safe_loc}</td></tr>
+                <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: 700;">Provider Name</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0;">{safe_provider}</td></tr>
+                <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: 700;">Contact Number</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0;"><a href="tel:{safe_contact}" style="color: #047857; font-weight: 700;">{safe_contact}</a></td></tr>
+            </table>
+            <div style="margin: 20px 0;">
+                <a href="{safe_maps}" target="_blank" rel="noopener" style="display: inline-block; background: #059669; color: #ffffff; text-decoration: none; padding: 10px 18px; border-radius: 8px; font-weight: 700; font-size: 14px; margin-right: 8px;">Open Location in Google Maps</a>
+                <a href="https://annasetuai.co.in/available-foods" target="_blank" rel="noopener" style="display: inline-block; background: #0f172a; color: #ffffff; text-decoration: none; padding: 10px 18px; border-radius: 8px; font-weight: 700; font-size: 14px;">Request Food</a>
+            </div>
+            <p style="font-size: 12.5px; color: #64748b;">Sent automatically by Annasetu AI.</p>
+        </div>
+        """
+        text_body = (
+            f"Hi {rec['name']},\n\n"
+            f"New surplus food has been posted on Annasetu AI:\n"
+            f"- Food Posted: {food_name} ({food_type})\n"
+            f"- Quantity: {quantity}\n"
+            f"- Available Until: {available_until or 'Not specified'}\n"
+            f"- Location: {location}\n"
+            f"- Google Maps Link: {maps_url}\n"
+            f"- Provider Name: {provider_name}\n"
+            f"- Contact: {contact}\n\n"
+            f"Request pickup at: https://annasetuai.co.in/available-foods\n"
+        )
+        email_items.append({
+            "from": sender_email,
+            "to": [rec["email"]],
+            "subject": subject,
+            "html": html_body,
+            "text": text_body,
+        })
+
+    for i in range(0, len(email_items), 100):
+        batch = email_items[i:i + 100]
+        batch_ok = _send_resend_payload(
+            "https://api.resend.com/emails/batch",
+            api_key,
+            batch
+        )
+        if not batch_ok:
+            for item in batch:
+                _send_resend_payload("https://api.resend.com/emails", api_key, item)
+                time.sleep(0.15)
+        elif i + 100 < len(email_items):
+            time.sleep(0.2)
 
 
 # ============================================================
@@ -1572,6 +1957,33 @@ _care_cache_lock = threading.Lock()
 _care_centers_cache = {}
 CARE_CACHE_TTL = 600  # 10 minutes
 
+VERIFIED_COMMUNITY_CENTERS = [
+    # Hyderabad & Secunderabad
+    {"name": "Sishuvihar (Govt. Child Care & Anganwadi Hub)", "category": "Anganwadi", "latitude": 17.4435, "longitude": 78.4426, "address": "H.No. 8-3-222, Vengalraonagar, Near Sarathi Studio, Ameerpet, Hyderabad - 500038", "phone": "9000528089"},
+    {"name": "Guild of Service Seva Samajam (Balika Nilayam)", "category": "Orphanage", "latitude": 17.3984, "longitude": 78.4552, "address": "10-3-561/3, Vijaya Nagar Colony, Hyderabad - 500057", "phone": "9959411164"},
+    {"name": "The Hyderabad Children Aid Society", "category": "Orphanage", "latitude": 17.3951, "longitude": 78.4312, "address": "H.No. 9-4-78/79, Nanal Nagar, Mehdipatnam, Hyderabad", "phone": "9866365761"},
+    {"name": "Don Bosco Navajeevan", "category": "Orphanage", "latitude": 17.3895, "longitude": 78.4673, "address": "Nampally, Hyderabad", "phone": "9440042925"},
+    {"name": "Vaidehi Sevasamithi (Vaidehi Ashram)", "category": "Orphanage", "latitude": 17.3596, "longitude": 78.5082, "address": "H.No. 17-1-473/V/3, Krishna Nagar, Saidabad, Hyderabad - 500059", "phone": "9866181573"},
+    {"name": "Indian Red Cross Home for the Aged", "category": "Old Age Home", "latitude": 17.4023, "longitude": 78.4847, "address": "3-6-212, Street 15, Himayat Nagar, Hyderabad - 500029", "phone": ""},
+    {"name": "Little Sisters Home for the Aged", "category": "Old Age Home", "latitude": 17.4256, "longitude": 78.5032, "address": "#6-1-33, Next to Gandhi Hospital, New Bhoiguda, Secunderabad - 500003", "phone": "040-27506194"},
+    {"name": "Chandra Rajeshwara Rao Old Age Home (CR Foundation)", "category": "Old Age Home", "latitude": 17.4622, "longitude": 78.3667, "address": "Serilingampally Mandal, Kondapur, Hyderabad - 500081", "phone": "9505656832"},
+    {"name": "Sai Seva Sangh Old Age Home", "category": "Old Age Home", "latitude": 17.4948, "longitude": 78.4066, "address": "99, Vivekananda Colony, Kukatpally, Hyderabad - 500072", "phone": "9440408808"},
+    {"name": "Association for the Care of the Aged (Ashram Sravana)", "category": "Old Age Home", "latitude": 17.4165, "longitude": 78.4912, "address": "8-14-1, Red Cross Street, Gandhi Nagar, Hyderabad - 500080", "phone": "040-23090559"},
+    {"name": "Action for Child NGO", "category": "NGO", "latitude": 17.4126, "longitude": 78.5086, "address": "D.No. 1-6-220/1, Ramnagar, Musheerabad, Hyderabad - 500020", "phone": "7013079301"},
+    {"name": "APSA (Association for Promoting Social Action)", "category": "NGO", "latitude": 17.3765, "longitude": 78.4660, "address": "Kolsavadi, Chudibazar, Nampally, Hyderabad", "phone": ""},
+    {"name": "Juvenile Welfare Children Home (Boys)", "category": "Orphanage", "latitude": 17.3621, "longitude": 78.5105, "address": "Near Police Station, Opp. Sitarama Temple, Saidabad, Hyderabad", "phone": "9948858408"},
+    {"name": "Kasturba Mahila Mandali Boys Home", "category": "Orphanage", "latitude": 17.3712, "longitude": 78.5184, "address": "Moosarambagh, Near Arora PG College, Hyderabad", "phone": "9849728979"},
+    # Visakhapatnam
+    {"name": "SOS Children's Villages of India", "category": "Orphanage", "latitude": 17.7445, "longitude": 83.3346, "address": "MVP Sector 3 & 4, MVP Colony, Visakhapatnam - 530017", "phone": "0891-2575722"},
+    {"name": "Prema Samajam", "category": "NGO", "latitude": 17.7161, "longitude": 83.3016, "address": "Daba Gardens, Visakhapatnam", "phone": "0891-2544774"},
+    {"name": "Visranthi Old Age Home", "category": "Old Age Home", "latitude": 17.7418, "longitude": 83.3368, "address": "Plot 107, Sector 12, Ushodaya Junction, MVP Colony, Visakhapatnam - 530017", "phone": ""},
+    {"name": "St. Joseph's Home for the Aged", "category": "Old Age Home", "latitude": 17.7118, "longitude": 83.3145, "address": "Gokhale Road, Apsara Road, Visakhapatnam", "phone": "0891-2706076"},
+    {"name": "Bhavani Old Age Home", "category": "Old Age Home", "latitude": 17.7347, "longitude": 83.3365, "address": "Pedawaltair, Visakhapatnam", "phone": "9490099081"},
+    {"name": "Desire Society", "category": "NGO", "latitude": 17.6905, "longitude": 83.2095, "address": "Gajuwaka, Visakhapatnam", "phone": "0891-6553577"},
+    {"name": "C.H.I.L.D. Orphanage", "category": "Orphanage", "latitude": 17.8105, "longitude": 83.3545, "address": "Madhurawada, Visakhapatnam", "phone": "0891-2501072"},
+    {"name": "Amma Vodi Charitable Trust", "category": "NGO", "latitude": 17.7523, "longitude": 83.2248, "address": "7-50, Gopalapatnam Main Road, Visakhapatnam - 530027", "phone": ""},
+]
+
 
 def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     if hasattr(database, "calculate_distance_km"):
@@ -1591,118 +2003,50 @@ def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
 def _classify_care_center(tags: dict, name: str, default_category: str = "NGO") -> str:
     combined = (
         f"{name} "
+        f"{tags.get('osm_value', '')} "
         f"{tags.get('amenity', '')} "
-        f"{tags.get('social_facility', '')} "
-        f"{tags.get('social_facility:for', '')} "
-        f"{tags.get('office', '')} "
-        f"{tags.get('type', '')} "
-        f"{tags.get('description', '')}"
+        f"{tags.get('social_facility', '')}"
     ).lower()
 
     if any(k in combined for k in ["anganwadi", "anganavadi", "icds", "balwadi", "childcare", "child care"]):
         return "Anganwadi"
-    if any(k in combined for k in ["orphanage", "orphan", "balashram", "shishu", "children_home", "children's home", "child home"]):
+    if any(k in combined for k in ["orphanage", "orphan", "balashram", "shishu", "children home", "balika"]):
         return "Orphanage"
-    if any(k in combined for k in ["old age", "old-age", "vridhashram", "senior citizen", "elderly", "nursing_home", "assisted_living", "retirement"]):
+    if any(k in combined for k in ["old age", "old-age", "vridhashram", "senior citizen", "elderly", "aged", "retirement"]):
         return "Old Age Home"
-    if any(k in combined for k in ["ngo", "trust", "foundation", "seva", "ashram", "charity", "society", "welfare", "akshaya", "helpage"]):
+    if any(k in combined for k in ["ngo", "trust", "foundation", "seva", "ashram", "charity", "society", "welfare"]):
         return "NGO"
     return default_category
 
 
-def _format_osm_address(tags: dict) -> str:
-    if tags.get("addr:full"):
-        return str(tags["addr:full"]).strip()
-    parts = [
-        tags.get("addr:housenumber"),
-        tags.get("addr:street"),
-        tags.get("addr:suburb") or tags.get("addr:neighbourhood") or tags.get("addr:locality"),
-        tags.get("addr:city") or tags.get("addr:town") or tags.get("addr:district"),
-        tags.get("addr:postcode"),
-    ]
-    cleaned = [str(p).strip() for p in parts if p and str(p).strip()]
-    return ", ".join(cleaned)
-
-
-def _fetch_overpass_tag_centers(lat: float, lon: float, radius_m: int) -> list:
-    # Fast tag-only query (avoids full-database regex scan timeouts on large cities)
-    overpass_query = f"""
-    [out:json][timeout:10];
-    (
-      nwr(around:{radius_m},{lat},{lon})["amenity"~"social_facility|nursing_home|childcare|community_centre"];
-      nwr(around:{radius_m},{lat},{lon})["social_facility"];
-      nwr(around:{radius_m},{lat},{lon})["office"~"ngo|foundation|association|charity"];
-    );
-    out center 80;
-    """
-    endpoints = [
-        "https://overpass-api.de/api/interpreter",
-        "https://overpass.kumi.systems/api/interpreter",
-    ]
-    for endpoint in endpoints:
-        try:
-            body = urllib.parse.urlencode({"data": overpass_query}).encode("utf-8")
-            req = urllib.request.Request(
-                endpoint,
-                data=body,
-                headers={
-                    "Content-Type": "application/x-www-form-urlencoded",
-                    "User-Agent": "AnnasetuAI/1.0 (contact@annasetuai.co.in)"
-                },
-                method="POST"
-            )
-            with urllib.request.urlopen(req, timeout=11) as resp:
-                if 200 <= resp.status < 300:
-                    parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
-                    return parsed.get("elements", [])
-        except Exception as exc:
-            print("OVERPASS FAST LOOKUP ERROR:", endpoint, exc)
-    return []
-
-
-def _fetch_nominatim_care_centers(lat: float, lon: float, radius_km: float) -> list:
-    lat_delta = radius_km / 111.0
-    lon_delta = radius_km / max(20.0, 111.0 * math.cos(math.radians(lat)))
-    left = lon - lon_delta
-    right = lon + lon_delta
-    top = lat + lat_delta
-    bottom = lat - lat_delta
-    viewbox = f"{left:.5f},{top:.5f},{right:.5f},{bottom:.5f}"
-
+def _fetch_photon_care_centers(lat: float, lon: float, radius_km: float) -> list:
     searches = [
-        ("Anganwadi", "Anganwadi"),
-        ("Orphanage", "Orphanage"),
-        ("Old age home", "Old Age Home"),
+        ("anganwadi", "Anganwadi"),
+        ("orphanage", "Orphanage"),
+        ("old age home", "Old Age Home"),
         ("NGO", "NGO"),
     ]
-
     results = []
     for query_term, default_cat in searches:
         params = urllib.parse.urlencode({
             "q": query_term,
-            "format": "jsonv2",
-            "addressdetails": 1,
-            "extratags": 1,
+            "lat": f"{lat:.5f}",
+            "lon": f"{lon:.5f}",
             "limit": 15,
-            "countrycodes": "in",
-            "bounded": 1,
-            "viewbox": viewbox,
         })
-        url = f"https://nominatim.openstreetmap.org/search?{params}"
+        url = f"https://photon.komoot.io/api/?{params}"
         req = urllib.request.Request(
             url,
-            headers={"User-Agent": "AnnasetuAI/1.0 (contact@annasetuai.co.in)"}
+            headers={"User-Agent": "AnnasetuAI/1.0 (https://annasetuai.co.in)"}
         )
         try:
             with urllib.request.urlopen(req, timeout=8) as resp:
                 if 200 <= resp.status < 300:
-                    items = json.loads(resp.read().decode("utf-8", errors="replace"))
-                    for item in items:
-                        results.append((item, default_cat))
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    for feat in data.get("features", []):
+                        results.append((feat, default_cat))
         except Exception as exc:
-            print("NOMINATIM CARE LOOKUP ERROR:", query_term, exc)
-        time.sleep(0.25)
-
+            print("PHOTON LOOKUP ERROR:", query_term, exc)
     return results
 
 
@@ -1712,31 +2056,31 @@ async def api_geocode_area(q: str = Query(..., min_length=2, max_length=120)):
     if not clean_q:
         return JSONResponse(status_code=400, content={"success": False, "message": "Enter an area or city name."})
 
-    params = urllib.parse.urlencode({
-        "q": clean_q,
-        "format": "jsonv2",
-        "limit": 1,
-        "countrycodes": "in",
-    })
-    url = f"https://nominatim.openstreetmap.org/search?{params}"
+    params = urllib.parse.urlencode({"q": f"{clean_q}, India", "limit": 1})
+    url = f"https://photon.komoot.io/api/?{params}"
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "AnnasetuAI/1.0 (contact@annasetuai.co.in)"}
+        headers={"User-Agent": "AnnasetuAI/1.0 (https://annasetuai.co.in)"}
     )
     try:
         with urllib.request.urlopen(req, timeout=8) as resp:
-            items = json.loads(resp.read().decode("utf-8", errors="replace"))
-            if not items:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            features = data.get("features") or []
+            if not features:
                 return JSONResponse(
                     status_code=404,
                     content={"success": False, "message": f'Could not find "{clean_q}". Try adding city/state.'}
                 )
-            top = items[0]
+            top = features[0]
+            coords = top["geometry"]["coordinates"]
+            props = top.get("properties") or {}
+            label_parts = [props.get("name"), props.get("city") or props.get("district"), props.get("state")]
+            display = ", ".join([str(p) for p in label_parts if p]) or clean_q
             return {
                 "success": True,
-                "latitude": float(top["lat"]),
-                "longitude": float(top["lon"]),
-                "display_name": str(top.get("display_name") or clean_q).split(", India")[0]
+                "latitude": float(coords[1]),
+                "longitude": float(coords[0]),
+                "display_name": display
             }
     except Exception as exc:
         print("GEOCODE AREA ERROR:", exc)
@@ -1750,7 +2094,7 @@ async def api_geocode_area(q: str = Query(..., min_length=2, max_length=120)):
 async def api_nearby_care_centers(
     latitude: float = Query(...),
     longitude: float = Query(...),
-    radius_km: float = Query(10.0)
+    radius_km: float = Query(50.0)
 ):
     try:
         lat, lon = validate_coordinates(latitude, longitude)
@@ -1759,8 +2103,7 @@ async def api_nearby_care_centers(
     except ValueError as e:
         return JSONResponse(status_code=400, content={"success": False, "message": str(e)})
 
-    radius_km = max(1.0, min(float(radius_km or 10.0), 30.0))
-    radius_m = int(radius_km * 1000)
+    radius_km = max(1.0, min(float(radius_km or 50.0), 50.0))
 
     cache_key = (round(lat, 2), round(lon, 2), int(radius_km))
     now = time.time()
@@ -1776,11 +2119,11 @@ async def api_nearby_care_centers(
     seen = set()
     places = []
 
-    def _add_place(name, category, el_lat, el_lon, address="", phone="", website="", opening_hours=""):
+    def _add_place(name, category, el_lat, el_lon, address="", phone="", opening_hours=""):
         clean_name = str(name or "").strip()
         if not clean_name:
             return
-        dedup_key = (clean_name.lower(), round(el_lat, 4), round(el_lon, 4))
+        dedup_key = (clean_name.lower(), round(el_lat, 3), round(el_lon, 3))
         if dedup_key in seen:
             return
         dist = round(_haversine_km(lat, lon, el_lat, el_lon), 2)
@@ -1793,61 +2136,53 @@ async def api_nearby_care_centers(
             "distance_km": dist,
             "address": str(address or "").strip(),
             "phone": str(phone or "").strip(),
-            "website": str(website or "").strip(),
             "opening_hours": str(opening_hours or "").strip(),
             "latitude": el_lat,
             "longitude": el_lon,
             "directions_url": f"https://www.google.com/maps/dir/?api=1&destination={el_lat},{el_lon}"
         })
 
-    # 1. Fast tag-based Overpass lookup
-    for el in _fetch_overpass_tag_centers(lat, lon, radius_m):
-        tags = el.get("tags") or {}
-        name = tags.get("name") or tags.get("operator")
-        el_lat = el.get("lat") if el.get("lat") is not None else (el.get("center") or {}).get("lat")
-        el_lon = el.get("lon") if el.get("lon") is not None else (el.get("center") or {}).get("lon")
-        if not name or el_lat is None or el_lon is None:
-            continue
-        try:
-            el_lat, el_lon = float(el_lat), float(el_lon)
-        except Exception:
-            continue
+    # 1. Verified Community Directory entries within radius
+    for item in VERIFIED_COMMUNITY_CENTERS:
         _add_place(
-            name=name,
-            category=_classify_care_center(tags, str(name), "NGO"),
-            el_lat=el_lat,
-            el_lon=el_lon,
-            address=_format_osm_address(tags),
-            phone=tags.get("contact:phone") or tags.get("phone") or "",
-            website=tags.get("contact:website") or tags.get("website") or "",
-            opening_hours=tags.get("opening_hours") or ""
+            name=item["name"],
+            category=item["category"],
+            el_lat=item["latitude"],
+            el_lon=item["longitude"],
+            address=item.get("address", ""),
+            phone=item.get("phone", "")
         )
 
-    # 2. Indexed Nominatim fallback for Anganwadi, Orphanage, Old Age Home & NGO
-    if len(places) < 12:
-        for item, default_cat in _fetch_nominatim_care_centers(lat, lon, radius_km):
-            try:
-                el_lat = float(item["lat"])
-                el_lon = float(item["lon"])
-            except Exception:
-                continue
-            extratags = item.get("extratags") or {}
-            raw_name = item.get("name") or str(item.get("display_name", "")).split(",")[0]
-            display_addr = str(item.get("display_name") or "")
-            if "," in display_addr:
-                display_addr = display_addr.split(",", 1)[1].replace(", India", "").strip()
-            _add_place(
-                name=raw_name,
-                category=_classify_care_center(extratags, raw_name, default_cat),
-                el_lat=el_lat,
-                el_lon=el_lon,
-                address=display_addr,
-                phone=extratags.get("contact:phone") or extratags.get("phone") or "",
-                website=extratags.get("contact:website") or extratags.get("website") or "",
-                opening_hours=extratags.get("opening_hours") or ""
-            )
+    # 2. Fast Photon API POI search
+    for feat, default_cat in _fetch_photon_care_centers(lat, lon, radius_km):
+        coords = (feat.get("geometry") or {}).get("coordinates") or []
+        props = feat.get("properties") or {}
+        if len(coords) < 2:
+            continue
+        try:
+            el_lon = float(coords[0])
+            el_lat = float(coords[1])
+        except Exception:
+            continue
+        raw_name = props.get("name") or props.get("street") or ""
+        addr_parts = [
+            props.get("street"),
+            props.get("district"),
+            props.get("locality"),
+            props.get("city"),
+            props.get("state"),
+            props.get("postcode"),
+        ]
+        address = ", ".join([str(p) for p in addr_parts if p])
+        _add_place(
+            name=raw_name,
+            category=_classify_care_center(props, raw_name, default_cat),
+            el_lat=el_lat,
+            el_lon=el_lon,
+            address=address
+        )
 
-    # 3. Also include registered Annasetu AI receivers saved in database
+    # 3. Registered Annasetu AI receivers saved in database
     try:
         for rec in database.get_all_receiver_locations():
             rec = dict(rec)
@@ -2148,7 +2483,7 @@ async def resend_otp_submit(request: Request):
 
 
 # ============================================================
-# LOGIN PAGE & USER
+# LOGIN PAGE & USER (DUAL-ROLE PROVIDER / RECEIVER)
 # ============================================================
 
 @app.get("/login", response_class=HTMLResponse)
@@ -2160,22 +2495,39 @@ async def login_page(request: Request):
 async def login_user(
     request: Request,
     email: str = Form(...),
-    password: str = Form(...)
+    password: str = Form(...),
+    login_role: str = Form("")
 ):
+    def _login_error(msg: str):
+        return RedirectResponse(
+            f"/login?error={urllib.parse.quote(msg)}",
+            status_code=303
+        )
+
     try:
         clean_email = validate_email(email)
     except ValueError:
-        return HTMLResponse("Invalid email or password.", status_code=401)
+        return _login_error("Invalid email or password.")
 
     if len(password) > 256:
-        return HTMLResponse("Invalid email or password.", status_code=401)
+        return _login_error("Invalid email or password.")
 
     user = database.get_user_by_email(clean_email)
     if not user:
-        return HTMLResponse("Invalid email or password.", status_code=401)
+        return _login_error("Invalid email or password.")
 
     if not verify_password(password, user["password_hash"]):
-        return HTMLResponse("Invalid email or password.", status_code=401)
+        return _login_error("Invalid email or password.")
+
+    selected_role = sanitize_text(login_role, 20).lower()
+    user_role = str(user["role"]).lower()
+
+    if selected_role in {"provider", "receiver"} and user_role in {"provider", "receiver"}:
+        if user_role != selected_role:
+            correct_btn = "Login as Provider" if user_role == "provider" else "Login as Receiver"
+            return _login_error(
+                f"This email is registered as a {user_role.title()}. Please click '{correct_btn}'."
+            )
 
     if password_needs_rehash(user["password_hash"]):
         try:
@@ -2480,6 +2832,25 @@ async def post_food(request: Request):
                         )
             except Exception as e:
                 print("FOOD NOTIFICATION ERROR:", e)
+
+        try:
+            threading.Thread(
+                target=notify_registered_receivers_by_email,
+                kwargs={
+                    "food_name": food_name,
+                    "quantity": quantity,
+                    "food_type": food_type,
+                    "location": location,
+                    "provider_name": provider_name,
+                    "contact": contact,
+                    "available_until": available_until,
+                    "latitude": latitude,
+                    "longitude": longitude,
+                },
+                daemon=True
+            ).start()
+        except Exception as e:
+            print("FOOD EMAIL THREAD ERROR:", e)
 
     return JSONResponse(content=response_data)
 
